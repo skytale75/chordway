@@ -1,6 +1,7 @@
 use crate::config::{
     BindItem, ChordwayConfig, ModifierMode, ThemeConfig, WorkspaceProvider, WorkspacesConfig,
     config_path_for_name, default_config_dir, default_workspaces_filename, detect_wm, list_configs,
+    list_styles, style_path_for_name,
 };
 use crate::css::generate_popup_css;
 use gtk4::gdk;
@@ -114,6 +115,9 @@ struct EditorWidgets {
     bg_opacity_spin: SpinButton,
     font_dropdown: DropDown,
     font_families: Vec<String>,
+    styles_dropdown: DropDown,
+    style_paths: Rc<RefCell<Vec<PathBuf>>>,
+    suppress_styles_dropdown: Rc<Cell<bool>>,
 
     providers: Vec<(WorkspaceProvider, ProviderPanel)>,
 
@@ -371,7 +375,16 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     add_grid_row_col(&style_grid, 7, 2, "Button Spacing (px):", &btn_spacing_spin);
     add_grid_row_col(&style_grid, 8, 2, "Window Opacity:", &win_opacity_spin);
 
-    let style_frame = make_bold_frame("Colors & Button Styling");
+    let style_frame = Frame::new(None);
+    let style_header = GtkBox::new(Orientation::Horizontal, 8);
+    let style_title = Label::new(None);
+    style_title.set_markup("<b>Colors &amp; Button Styling</b>");
+    let save_style_btn = Button::with_label("Save Style");
+    let styles_dropdown = DropDown::from_strings(&["Load Style..."]);
+    style_header.append(&style_title);
+    style_header.append(&save_style_btn);
+    style_header.append(&styles_dropdown);
+    style_frame.set_label_widget(Some(&style_header));
     style_frame.set_child(Some(&style_grid));
     content.append(&style_frame);
 
@@ -443,10 +456,13 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     let binds_tab = GtkBox::new(Orientation::Vertical, 8);
     binds_tab.add_css_class("chordway-binds-tab");
 
+    let binds_btn_row = GtkBox::new(Orientation::Horizontal, 8);
     let add_bind_btn = Button::with_label("+ Add Bind");
     add_bind_btn.add_css_class("chordway-add-bind-btn");
-    add_bind_btn.set_halign(gtk4::Align::Start);
-    binds_tab.append(&add_bind_btn);
+    let dup_bind_btn = Button::with_label("Duplicate Bind");
+    binds_btn_row.append(&add_bind_btn);
+    binds_btn_row.append(&dup_bind_btn);
+    binds_tab.append(&binds_btn_row);
 
     let binds_scrolled = ScrolledWindow::builder()
         .vexpand(true)
@@ -530,6 +546,9 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
         bg_opacity_spin,
         font_dropdown,
         font_families,
+        styles_dropdown,
+        style_paths: Rc::new(RefCell::new(Vec::new())),
+        suppress_styles_dropdown: Rc::new(Cell::new(false)),
         providers,
         binds_box,
         bind_rows: Rc::new(RefCell::new(Vec::new())),
@@ -538,6 +557,7 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
 
     populate_editor(&widgets, &initial_cfg);
     refresh_config_dropdown(&widgets, Some(&default_path));
+    refresh_styles_dropdown(&widgets);
     update_wm_snippet(&widgets);
     wire_live_preview_signals(&widgets);
 
@@ -615,11 +635,17 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
         });
     }
 
-    // Wire Add Bind
+    // Wire Add Bind & Duplicate Bind
     {
         let w = widgets.clone();
         add_bind_btn.connect_clicked(move |_| {
             append_bind_row(&w, &BindItem::default());
+        });
+    }
+    {
+        let w = widgets.clone();
+        dup_bind_btn.connect_clicked(move |_| {
+            duplicate_last_bind(&w);
         });
     }
 
@@ -682,6 +708,46 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
                 _ => {}
             }
             dd.set_selected(0);
+        });
+    }
+
+    // Wire Save Style & Load Style
+    {
+        let w = widgets.clone();
+        let parent_win = window.clone();
+        save_style_btn.connect_clicked(move |_| {
+            show_save_style_dialog(&parent_win, &w);
+        });
+    }
+    {
+        let w = widgets.clone();
+        widgets.styles_dropdown.connect_selected_notify(move |dd| {
+            if w.suppress_styles_dropdown.get() {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            if idx == 0 {
+                return;
+            }
+            let path_opt = w.style_paths.borrow().get(idx - 1).cloned();
+            if let Some(path) = path_opt {
+                match ThemeConfig::load_from_file(&path) {
+                    Ok(theme) => {
+                        apply_theme_to_editor(&w, &theme);
+                        refresh_live_preview(&w);
+                        let name = path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        w.status_label
+                            .set_text(&format!("Loaded style '{name}'."));
+                    }
+                    Err(e) => w.status_label.set_text(&format!("Error: {e}")),
+                }
+            }
+            w.suppress_styles_dropdown.set(true);
+            dd.set_selected(0);
+            w.suppress_styles_dropdown.set(false);
         });
     }
 
@@ -827,55 +893,7 @@ fn populate_editor(w: &EditorWidgets, cfg: &ChordwayConfig) {
         .set_text(cfg.shift_description.as_deref().unwrap_or(""));
     w.columns_spin.set_value(cfg.columns as f64);
 
-    set_color_btn(&w.bg_color, &cfg.theme.background);
-    set_color_btn(&w.alt_bg_color, &cfg.theme.alt_background);
-    set_color_btn(&w.shift_bg_color, &cfg.theme.shift_background);
-    set_color_btn(&w.text_color, &cfg.theme.text_color);
-    set_color_btn(&w.highlight_color, &cfg.theme.highlight_color);
-    set_color_btn(&w.btn_bg_color, &cfg.theme.button_background);
-    set_color_btn(&w.btn_text_color, &cfg.theme.button_text_color);
-    set_color_btn(&w.border_color, &cfg.theme.border_color);
-    set_color_btn(&w.win_border_color, &cfg.theme.window_border_color);
-
-    w.border_width_spin.set_value(if cfg.theme.border_enabled {
-        cfg.theme.border_width as f64
-    } else {
-        0.0
-    });
-    w.win_border_width_spin
-        .set_value(cfg.theme.window_border_width as f64);
-    w.btn_radius_spin.set_value(if cfg.theme.rounded {
-        cfg.theme.border_radius as f64
-    } else {
-        0.0
-    });
-    w.win_radius_spin.set_value(if cfg.theme.rounded {
-        cfg.theme.window_radius as f64
-    } else {
-        0.0
-    });
-    w.btn_padding_spin.set_value(cfg.theme.button_padding as f64);
-    w.btn_spacing_spin.set_value(cfg.theme.button_spacing as f64);
-    w.title_font_spin.set_value(cfg.theme.title_font_size as f64);
-    w.desc_font_spin
-        .set_value(cfg.theme.description_font_size as f64);
-    w.header_bg_enabled_switch
-        .set_active(cfg.theme.header_background_enabled);
-    set_color_btn(&w.header_bg_color, &cfg.theme.header_background);
-    w.header_radius_spin
-        .set_value(cfg.theme.header_radius as f64);
-    w.header_opacity_spin
-        .set_value(cfg.theme.header_background_opacity);
-    w.win_opacity_spin.set_value(cfg.theme.window_opacity);
-    w.bg_opacity_spin.set_value(cfg.theme.background_opacity);
-    let font_idx = cfg
-        .theme
-        .font_family
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(|f| w.font_families.iter().position(|entry| entry == f))
-        .unwrap_or(0);
-    w.font_dropdown.set_selected(font_idx as u32);
+    apply_theme_to_editor(w, &cfg.theme);
 
     // Reset all provider panels to defaults first, then activate whichever is configured
     for (_, panel) in &w.providers {
@@ -899,6 +917,102 @@ fn populate_editor(w: &EditorWidgets, cfg: &ChordwayConfig) {
     }
 
     refresh_live_preview(w);
+}
+
+fn apply_theme_to_editor(w: &EditorWidgets, theme: &ThemeConfig) {
+    set_color_btn(&w.bg_color, &theme.background);
+    set_color_btn(&w.alt_bg_color, &theme.alt_background);
+    set_color_btn(&w.shift_bg_color, &theme.shift_background);
+    set_color_btn(&w.text_color, &theme.text_color);
+    set_color_btn(&w.highlight_color, &theme.highlight_color);
+    set_color_btn(&w.btn_bg_color, &theme.button_background);
+    set_color_btn(&w.btn_text_color, &theme.button_text_color);
+    set_color_btn(&w.border_color, &theme.border_color);
+    set_color_btn(&w.win_border_color, &theme.window_border_color);
+
+    w.border_width_spin.set_value(if theme.border_enabled {
+        theme.border_width as f64
+    } else {
+        0.0
+    });
+    w.win_border_width_spin
+        .set_value(theme.window_border_width as f64);
+    w.btn_radius_spin.set_value(if theme.rounded {
+        theme.border_radius as f64
+    } else {
+        0.0
+    });
+    w.win_radius_spin.set_value(if theme.rounded {
+        theme.window_radius as f64
+    } else {
+        0.0
+    });
+    w.btn_padding_spin.set_value(theme.button_padding as f64);
+    w.btn_spacing_spin.set_value(theme.button_spacing as f64);
+    w.title_font_spin.set_value(theme.title_font_size as f64);
+    w.desc_font_spin
+        .set_value(theme.description_font_size as f64);
+    w.header_bg_enabled_switch
+        .set_active(theme.header_background_enabled);
+    set_color_btn(&w.header_bg_color, &theme.header_background);
+    w.header_radius_spin.set_value(theme.header_radius as f64);
+    w.header_opacity_spin
+        .set_value(theme.header_background_opacity);
+    w.win_opacity_spin.set_value(theme.window_opacity);
+    w.bg_opacity_spin.set_value(theme.background_opacity);
+    let font_idx = theme
+        .font_family
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .and_then(|f| w.font_families.iter().position(|entry| entry == f))
+        .unwrap_or(0);
+    w.font_dropdown.set_selected(font_idx as u32);
+}
+
+fn duplicate_last_bind(w: &EditorWidgets) {
+    let opt = |entry: &Entry| -> Option<String> {
+        let s = entry.text().trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    };
+
+    let duplicated = {
+        let rows = w.bind_rows.borrow();
+        let Some(last) = rows.last() else {
+            w.status_label.set_text("No bind to duplicate.");
+            return;
+        };
+        BindItem {
+            key: increment_key_number(last.key.text().trim()),
+            label: last.label.text().trim().to_string(),
+            alt_label: opt(&last.alt_label),
+            shift_label: opt(&last.shift_label),
+            command: last.command.text().trim().to_string(),
+            alt_command: opt(&last.alt_command),
+            shift_command: opt(&last.shift_command),
+            show_key: last.show_key.is_active(),
+            stay_open: false,
+            highlight_key: false,
+        }
+    };
+
+    append_bind_row(w, &duplicated);
+    refresh_live_preview(w);
+}
+
+fn increment_key_number(key: &str) -> String {
+    let digit_start = key
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_digit())
+        .last()
+        .map(|(idx, _)| idx);
+
+    if let Some(start) = digit_start
+        && let Ok(num) = key[start..].parse::<u64>()
+    {
+        return format!("{}{}", &key[..start], num + 1);
+    }
+    key.to_string()
 }
 
 fn append_bind_row(w: &EditorWidgets, item: &BindItem) {
@@ -1024,43 +1138,47 @@ fn collect_config(w: &EditorWidgets) -> ChordwayConfig {
         alt_description: opt(&w.alt_desc_entry),
         shift_description: opt(&w.shift_desc_entry),
         columns: w.columns_spin.value() as u32,
-        theme: ThemeConfig {
-            background: get_color_hex(&w.bg_color),
-            alt_background: get_color_hex(&w.alt_bg_color),
-            shift_background: get_color_hex(&w.shift_bg_color),
-            text_color: get_color_hex(&w.text_color),
-            highlight_color: get_color_hex(&w.highlight_color),
-            button_background: get_color_hex(&w.btn_bg_color),
-            button_text_color: get_color_hex(&w.btn_text_color),
-            border_enabled: w.border_width_spin.value() as u32 > 0,
-            border_width: w.border_width_spin.value() as u32,
-            border_color: get_color_hex(&w.border_color),
-            window_border_width: w.win_border_width_spin.value() as u32,
-            window_border_color: get_color_hex(&w.win_border_color),
-            rounded: w.btn_radius_spin.value() as u32 > 0 || w.win_radius_spin.value() as u32 > 0,
-            border_radius: w.btn_radius_spin.value() as u32,
-            window_radius: w.win_radius_spin.value() as u32,
-            button_padding: w.btn_padding_spin.value() as u32,
-            button_spacing: w.btn_spacing_spin.value() as u32,
-            title_font_size: w.title_font_spin.value() as u32,
-            description_font_size: w.desc_font_spin.value() as u32,
-            header_background_enabled: w.header_bg_enabled_switch.is_active(),
-            header_background: get_color_hex(&w.header_bg_color),
-            header_background_opacity: w.header_opacity_spin.value(),
-            header_radius: w.header_radius_spin.value() as u32,
-            window_opacity: w.win_opacity_spin.value(),
-            background_opacity: w.bg_opacity_spin.value(),
-            font_family: {
-                let idx = w.font_dropdown.selected() as usize;
-                if idx == 0 {
-                    None
-                } else {
-                    w.font_families.get(idx).cloned()
-                }
-            },
-        },
+        theme: collect_theme(w),
         workspaces,
         binds,
+    }
+}
+
+fn collect_theme(w: &EditorWidgets) -> ThemeConfig {
+    ThemeConfig {
+        background: get_color_hex(&w.bg_color),
+        alt_background: get_color_hex(&w.alt_bg_color),
+        shift_background: get_color_hex(&w.shift_bg_color),
+        text_color: get_color_hex(&w.text_color),
+        highlight_color: get_color_hex(&w.highlight_color),
+        button_background: get_color_hex(&w.btn_bg_color),
+        button_text_color: get_color_hex(&w.btn_text_color),
+        border_enabled: w.border_width_spin.value() as u32 > 0,
+        border_width: w.border_width_spin.value() as u32,
+        border_color: get_color_hex(&w.border_color),
+        window_border_width: w.win_border_width_spin.value() as u32,
+        window_border_color: get_color_hex(&w.win_border_color),
+        rounded: w.btn_radius_spin.value() as u32 > 0 || w.win_radius_spin.value() as u32 > 0,
+        border_radius: w.btn_radius_spin.value() as u32,
+        window_radius: w.win_radius_spin.value() as u32,
+        button_padding: w.btn_padding_spin.value() as u32,
+        button_spacing: w.btn_spacing_spin.value() as u32,
+        title_font_size: w.title_font_spin.value() as u32,
+        description_font_size: w.desc_font_spin.value() as u32,
+        header_background_enabled: w.header_bg_enabled_switch.is_active(),
+        header_background: get_color_hex(&w.header_bg_color),
+        header_background_opacity: w.header_opacity_spin.value(),
+        header_radius: w.header_radius_spin.value() as u32,
+        window_opacity: w.win_opacity_spin.value(),
+        background_opacity: w.bg_opacity_spin.value(),
+        font_family: {
+            let idx = w.font_dropdown.selected() as usize;
+            if idx == 0 {
+                None
+            } else {
+                w.font_families.get(idx).cloned()
+            }
+        },
     }
 }
 
@@ -1106,6 +1224,93 @@ fn refresh_config_dropdown(w: &EditorWidgets, select_path: Option<&Path>) {
     }
     *w.dropdown_paths.borrow_mut() = paths;
     w.suppress_dropdown.set(false);
+}
+
+fn refresh_styles_dropdown(w: &EditorWidgets) {
+    let paths = list_styles();
+    let mut labels = vec!["Load Style...".to_string()];
+    labels.extend(
+        paths
+            .iter()
+            .filter_map(|p| p.file_stem().map(|n| n.to_string_lossy().into_owned())),
+    );
+    let str_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+
+    w.suppress_styles_dropdown.set(true);
+    let model = StringList::new(&str_refs);
+    w.styles_dropdown.set_model(Some(&model));
+    w.styles_dropdown.set_selected(0);
+    *w.style_paths.borrow_mut() = paths;
+    w.suppress_styles_dropdown.set(false);
+}
+
+fn show_save_style_dialog(parent: &ApplicationWindow, w: &Rc<EditorWidgets>) {
+    let dialog = Window::builder()
+        .title("Save Style Template")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(340)
+        .resizable(false)
+        .build();
+
+    let vbox = GtkBox::new(Orientation::Vertical, 10);
+    vbox.set_margin_top(14);
+    vbox.set_margin_bottom(14);
+    vbox.set_margin_start(14);
+    vbox.set_margin_end(14);
+
+    let name_entry = Entry::builder()
+        .placeholder_text("e.g. dark-glass")
+        .hexpand(true)
+        .build();
+    let form = Grid::builder().row_spacing(8).column_spacing(10).build();
+    add_grid_row(&form, 0, "Style Name:", &name_entry);
+    vbox.append(&form);
+
+    let err_label = Label::new(None);
+    err_label.set_halign(gtk4::Align::Start);
+    vbox.append(&err_label);
+
+    let btn_row = GtkBox::new(Orientation::Horizontal, 8);
+    btn_row.set_halign(gtk4::Align::End);
+    let cancel_btn = Button::with_label("Cancel");
+    let save_btn = Button::with_label("Save");
+    btn_row.append(&cancel_btn);
+    btn_row.append(&save_btn);
+    vbox.append(&btn_row);
+
+    {
+        let dialog = dialog.clone();
+        cancel_btn.connect_clicked(move |_| dialog.close());
+    }
+
+    {
+        let dialog = dialog.clone();
+        let w = w.clone();
+        let name_entry = name_entry.clone();
+        let err_label = err_label.clone();
+
+        save_btn.connect_clicked(move |_| {
+            let raw_name = name_entry.text().trim().to_string();
+            if raw_name.is_empty() || raw_name.contains('/') {
+                err_label.set_text("Enter a valid style name (no '/').");
+                return;
+            }
+            let path = style_path_for_name(&raw_name);
+            let theme = collect_theme(&w);
+            if let Err(e) = theme.save_to_file(&path) {
+                err_label.set_text(&format!("Error: {e}"));
+                return;
+            }
+            refresh_styles_dropdown(&w);
+            w.status_label
+                .set_text(&format!("Saved style '{}'", raw_name.trim_end_matches(".toml")));
+            dialog.close();
+        });
+    }
+
+    dialog.set_child(Some(&vbox));
+    dialog.present();
 }
 
 fn show_new_config_dialog(parent: &ApplicationWindow, w: &Rc<EditorWidgets>) {
@@ -1755,5 +1960,14 @@ mod tests {
             mango,
             "bind=SUPER,KEY,spawn,chordway open '/home/mike/.config/chordway/Color Picker.toml'"
         );
+    }
+
+    #[test]
+    fn duplicate_key_increments_trailing_number() {
+        assert_eq!(increment_key_number("1"), "2");
+        assert_eq!(increment_key_number("9"), "10");
+        assert_eq!(increment_key_number("F1"), "F2");
+        assert_eq!(increment_key_number("a"), "a");
+        assert_eq!(increment_key_number(""), "");
     }
 }

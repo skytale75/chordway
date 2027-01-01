@@ -104,6 +104,27 @@ impl Default for ThemeConfig {
     }
 }
 
+impl ThemeConfig {
+    /// Saves a style template as a TOML file.
+    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create directory {}: {e}", parent.display()))?;
+        }
+        let body =
+            toml::to_string_pretty(self).map_err(|e| format!("Failed to serialize style: {e}"))?;
+        fs::write(path, body).map_err(|e| format!("Failed to write {}: {e}", path.display()))
+    }
+
+    /// Loads a style template from a TOML file.
+    pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+        toml::from_str(&raw)
+            .map_err(|e| format!("Failed to parse style TOML in {}: {e}", path.display()))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BindItem {
@@ -492,19 +513,41 @@ pub fn resolve_config_path(input: &Path) -> PathBuf {
 
 /// Maps a config name (e.g. `"screenshots"` or `"screenshots.toml"`) to `~/.config/chordway/screenshots.toml`.
 pub fn config_path_for_name(name: &str) -> PathBuf {
+    toml_path_in_dir(&default_config_dir(), name)
+}
+
+/// Lists all `.toml` config files in `~/.config/chordway/`, sorted by filename.
+pub fn list_configs() -> Vec<PathBuf> {
+    list_toml_in_dir(&default_config_dir())
+}
+
+/// Returns `~/.config/chordway/styles/`.
+pub fn default_styles_dir() -> PathBuf {
+    default_config_dir().join("styles")
+}
+
+/// Maps a style name (e.g. `"dark-glass"` or `"dark-glass.toml"`) to `~/.config/chordway/styles/dark-glass.toml`.
+pub fn style_path_for_name(name: &str) -> PathBuf {
+    toml_path_in_dir(&default_styles_dir(), name)
+}
+
+/// Lists all `.toml` style files in `~/.config/chordway/styles/`, sorted by filename.
+pub fn list_styles() -> Vec<PathBuf> {
+    list_toml_in_dir(&default_styles_dir())
+}
+
+fn toml_path_in_dir(dir: &Path, name: &str) -> PathBuf {
     let trimmed = name.trim();
     let file_name = if trimmed.ends_with(".toml") {
         trimmed.to_string()
     } else {
         format!("{trimmed}.toml")
     };
-    default_config_dir().join(file_name)
+    dir.join(file_name)
 }
 
-/// Lists all `.toml` config files in `~/.config/chordway/`, sorted by filename.
-pub fn list_configs() -> Vec<PathBuf> {
-    let dir = default_config_dir();
-    let Ok(entries) = fs::read_dir(&dir) else {
+fn list_toml_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut paths: Vec<PathBuf> = entries
@@ -604,5 +647,39 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn theme_style_roundtrip_preserves_attributes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "chordway_style_test_{}.toml",
+            std::process::id()
+        ));
+        let mut theme = ThemeConfig::default();
+        theme.background = "#123456".to_string();
+        theme.button_padding = 14;
+        theme.button_spacing = 16;
+        theme.title_font_size = 28;
+        theme.description_font_size = 15;
+        theme.header_background_enabled = true;
+        theme.header_background = "#abcdef".to_string();
+        theme.header_background_opacity = 0.75;
+        theme.header_radius = 12;
+        theme.font_family = Some("Inter".to_string());
+
+        theme.save_to_file(&tmp).expect("save style should succeed");
+        let loaded = ThemeConfig::load_from_file(&tmp).expect("load style should succeed");
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(loaded.background, "#123456");
+        assert_eq!(loaded.button_padding, 14);
+        assert_eq!(loaded.button_spacing, 16);
+        assert_eq!(loaded.title_font_size, 28);
+        assert_eq!(loaded.description_font_size, 15);
+        assert!(loaded.header_background_enabled);
+        assert_eq!(loaded.header_background, "#abcdef");
+        assert!((loaded.header_background_opacity - 0.75).abs() < 1e-6);
+        assert_eq!(loaded.header_radius, 12);
+        assert_eq!(loaded.font_family.as_deref(), Some("Inter"));
     }
 }
