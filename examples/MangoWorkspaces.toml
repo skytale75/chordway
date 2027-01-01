@@ -1,0 +1,36 @@
+#!/usr/bin/env -S chordway open
+
+title = "Workspaces"
+description = "switch to..."
+alt_description = "move active window to..."
+shift_description = "move active window silently to..."
+columns = 3
+binds = []
+
+[theme]
+background = "#262b73"
+alt_background = "#0d524c"
+shift_background = "#5c2b18"
+text_color = "#ffffff"
+button_background = "#ffffff"
+button_text_color = "#111111"
+border_enabled = true
+border_width = 2
+border_color = "#000000"
+rounded = true
+border_radius = 10
+window_radius = 14
+
+[workspaces]
+provider = "mangowm"
+enabled = true
+show_numbered = true
+numbered_count = 9
+show_special = true
+special_title = "Scratchpads"
+normal_action = "mmsg dispatch view,{id},0"
+alt_action = "mmsg dispatch tag,{id},0"
+shift_action = "mmsg dispatch tagsilent,{id}"
+special_normal_action = "mmsg dispatch toggle_scratchpad client,{id}"
+special_alt_action = "mmsg dispatch toggle_scratchpad client,{id}"
+special_shift_action = "mmsg dispatch minimized client,{id}"

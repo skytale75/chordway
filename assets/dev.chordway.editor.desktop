@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=ChordWay
+Comment=Native Wayland keybind menu & bind generator
+Exec=chordway edit
+Icon=chordway
+Terminal=false
+Type=Application
+Categories=Utility;Settings;
+Keywords=keybind;wayland;hyprland;niri;launcher;
+StartupWMClass=dev.chordway.editor

@@ -1,0 +1,34 @@
+#!/usr/bin/env -S chordway open
+
+title = "Workspaces"
+description = "switch to..."
+alt_description = "move active window to..."
+shift_description = "move active window silently to..."
+columns = 3
+binds = []
+
+[theme]
+background = "#262b73"
+alt_background = "#0d524c"
+shift_background = "#5c2b18"
+text_color = "#ffffff"
+button_background = "#ffffff"
+button_text_color = "#111111"
+border_enabled = true
+border_width = 2
+border_color = "#000000"
+rounded = true
+border_radius = 10
+window_radius = 14
+
+[workspaces]
+enabled = true
+numbered_count = 9
+show_special = true
+special_title = "Special Workspaces"
+normal_action = "hyprctl dispatch 'hl.dsp.focus({ workspace = {id} })'"
+alt_action = "hyprctl dispatch 'hl.dsp.window.move({ workspace = {id} })'"
+shift_action = """hyprctl dispatch 'hl.dsp.window.move({ workspace = "{id} silent" })'"""
+special_normal_action = """hyprctl dispatch 'hl.dsp.workspace.toggle_special("{name}")'"""
+special_alt_action = """hyprctl dispatch 'hl.dsp.window.move({ workspace = "special:{name}" })'"""
+special_shift_action = """hyprctl dispatch 'hl.dsp.window.move({ workspace = "special:{name} silent" })'"""
