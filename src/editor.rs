@@ -962,13 +962,22 @@ fn update_wm_snippet(w: &EditorWidgets) {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "chordway".to_string());
-    let snippet = match w.wm_format_dropdown.selected() {
-        1 => format!("bind = SUPER, KEY, exec, {exe} open \"{path}\""),
-        2 => format!("Mod+KEY {{ spawn \"{exe}\" \"open\" \"{path}\"; }}"),
-        3 => format!("bind=SUPER,KEY,spawn,{exe} open {path}"),
-        _ => format!("hl.bind(mod .. \" + KEY\", hl.dsp.exec_cmd(\"{exe} open {path}\"))"),
-    };
+    let snippet = format_wm_snippet(w.wm_format_dropdown.selected(), &exe, &path);
     w.wm_snippet_entry.set_text(&snippet);
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn format_wm_snippet(format_idx: u32, exe: &str, path: &str) -> String {
+    let quoted_path = shell_single_quote(path);
+    match format_idx {
+        1 => format!("bind = SUPER, KEY, exec, {exe} open {quoted_path}"),
+        2 => format!("Mod+KEY {{ spawn \"{exe}\" \"open\" \"{path}\"; }}"),
+        3 => format!("bind=SUPER,KEY,spawn,{exe} open {quoted_path}"),
+        _ => format!("hl.bind(mod .. \" + KEY\", hl.dsp.exec_cmd(\"{exe} open {quoted_path}\"))"),
+    }
 }
 
 fn refresh_config_dropdown(w: &EditorWidgets, select_path: Option<&Path>) {
@@ -1370,5 +1379,25 @@ mod tests {
     fn readme_converts_to_valid_pango_markup() {
         let markup = markdown_to_pango(include_str!("../README.md"));
         assert!(gtk4::pango::parse_markup(&markup, '\0').is_ok());
+    }
+
+    #[test]
+    fn wm_snippet_quotes_paths_with_spaces() {
+        let path = "/home/mike/.config/chordway/Color Picker.toml";
+        let hyprlua = format_wm_snippet(0, "chordway", path);
+        assert_eq!(
+            hyprlua,
+            "hl.bind(mod .. \" + KEY\", hl.dsp.exec_cmd(\"chordway open '/home/mike/.config/chordway/Color Picker.toml'\"))"
+        );
+        let hyprconf = format_wm_snippet(1, "chordway", path);
+        assert_eq!(
+            hyprconf,
+            "bind = SUPER, KEY, exec, chordway open '/home/mike/.config/chordway/Color Picker.toml'"
+        );
+        let mango = format_wm_snippet(3, "chordway", path);
+        assert_eq!(
+            mango,
+            "bind=SUPER,KEY,spawn,chordway open '/home/mike/.config/chordway/Color Picker.toml'"
+        );
     }
 }
