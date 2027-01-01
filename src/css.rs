@@ -22,6 +22,20 @@ pub fn generate_popup_css(theme: &ThemeConfig) -> String {
         "border: none;".to_string()
     };
     let btn_padding = theme.button_padding;
+    let title_size = theme.title_font_size.max(6);
+    let desc_size = theme.description_font_size.max(6);
+    let header_css = if theme.header_background_enabled {
+        let header_bg = hex_to_rgba(&theme.header_background, theme.header_background_opacity);
+        format!(
+            ".chordway-header {{\n    background-color: {header_bg};\n    border-radius: {}px;\n    padding: 10px 14px;\n    margin-bottom: 10px;\n}}\n\n.chordway-subtitle {{\n    font-size: {desc_size}px;\n    font-weight: 600;\n    color: {};\n    opacity: 0.92;\n    margin-bottom: 0;\n}}",
+            theme.header_radius, theme.text_color
+        )
+    } else {
+        format!(
+            ".chordway-header {{\n    background-color: transparent;\n}}\n\n.chordway-subtitle {{\n    font-size: {desc_size}px;\n    font-weight: 600;\n    color: {};\n    opacity: 0.92;\n    margin-bottom: 10px;\n}}",
+            theme.text_color
+        )
+    };
     let font_css = match theme.font_family.as_deref().map(str::trim) {
         Some(font) if !font.is_empty() => {
             let escaped = font.replace('\\', "\\\\").replace('"', "\\\"");
@@ -58,18 +72,12 @@ window.chordway-window {{
 }}
 
 .chordway-title {{
-    font-size: 22px;
+    font-size: {title_size}px;
     font-weight: 800;
     color: {fg};
 }}
 
-.chordway-subtitle {{
-    font-size: 13px;
-    font-weight: 600;
-    color: {fg};
-    opacity: 0.92;
-    margin-bottom: 10px;
-}}
+{header_css}
 
 .chordway-section-title {{
     font-size: 18px;
@@ -128,6 +136,8 @@ button.chordway-btn:active {{
         border_css = border_css,
         win_border_css = win_border_css,
         btn_padding = btn_padding,
+        title_size = title_size,
+        header_css = header_css,
         font_css = font_css,
     )
 }

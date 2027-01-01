@@ -103,6 +103,13 @@ struct EditorWidgets {
     btn_radius_spin: SpinButton,
     win_radius_spin: SpinButton,
     btn_padding_spin: SpinButton,
+    btn_spacing_spin: SpinButton,
+    title_font_spin: SpinButton,
+    desc_font_spin: SpinButton,
+    header_bg_enabled_switch: Switch,
+    header_bg_color: ColorDialogButton,
+    header_radius_spin: SpinButton,
+    header_opacity_spin: SpinButton,
     win_opacity_spin: SpinButton,
     bg_opacity_spin: SpinButton,
     font_dropdown: DropDown,
@@ -244,12 +251,33 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     shift_desc_entry.set_hexpand(true);
     let columns_spin = SpinButton::new(Some(&Adjustment::new(3.0, 1.0, 12.0, 1.0, 1.0, 0.0)), 1.0, 0);
     columns_spin.set_halign(gtk4::Align::Start);
+    let title_font_spin =
+        SpinButton::new(Some(&Adjustment::new(22.0, 8.0, 64.0, 1.0, 2.0, 0.0)), 1.0, 0);
+    title_font_spin.set_halign(gtk4::Align::Start);
+    let desc_font_spin =
+        SpinButton::new(Some(&Adjustment::new(13.0, 8.0, 48.0, 1.0, 2.0, 0.0)), 1.0, 0);
+    desc_font_spin.set_halign(gtk4::Align::Start);
+    let header_bg_enabled_switch = Switch::new();
+    header_bg_enabled_switch.set_halign(gtk4::Align::Start);
+    let header_bg_color = make_color_btn();
+    let header_radius_spin =
+        SpinButton::new(Some(&Adjustment::new(10.0, 0.0, 32.0, 1.0, 1.0, 0.0)), 1.0, 0);
+    header_radius_spin.set_halign(gtk4::Align::Start);
+    let header_opacity_spin =
+        SpinButton::new(Some(&Adjustment::new(0.5, 0.0, 1.0, 0.05, 0.1, 0.0)), 0.05, 2);
+    header_opacity_spin.set_halign(gtk4::Align::Start);
 
     add_grid_row_col(&general_grid, 0, 0, "Window Title:", &title_entry);
     add_grid_row_col(&general_grid, 0, 2, "Grid Columns:", &columns_spin);
     add_grid_row_col(&general_grid, 1, 0, "Description:", &desc_entry);
     add_grid_row_col(&general_grid, 1, 2, "Alt Description:", &alt_desc_entry);
     add_grid_row_col(&general_grid, 2, 0, "Shift Description:", &shift_desc_entry);
+    add_grid_row_col(&general_grid, 2, 2, "Title Font Size (px):", &title_font_spin);
+    add_grid_row_col(&general_grid, 3, 0, "Description Font Size (px):", &desc_font_spin);
+    add_grid_row_col(&general_grid, 3, 2, "Header Background:", &header_bg_enabled_switch);
+    add_grid_row_col(&general_grid, 4, 0, "Header Bg Color:", &header_bg_color);
+    add_grid_row_col(&general_grid, 4, 2, "Header Radius (px):", &header_radius_spin);
+    add_grid_row_col(&general_grid, 5, 0, "Header Opacity:", &header_opacity_spin);
 
     let general_frame = make_bold_frame("Window & Descriptions");
     general_frame.set_child(Some(&general_grid));
@@ -287,6 +315,9 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     let btn_padding_spin =
         SpinButton::new(Some(&Adjustment::new(8.0, 0.0, 40.0, 1.0, 2.0, 0.0)), 1.0, 0);
     btn_padding_spin.set_halign(gtk4::Align::Start);
+    let btn_spacing_spin =
+        SpinButton::new(Some(&Adjustment::new(10.0, 0.0, 40.0, 1.0, 2.0, 0.0)), 1.0, 0);
+    btn_spacing_spin.set_halign(gtk4::Align::Start);
     let win_opacity_spin =
         SpinButton::new(Some(&Adjustment::new(1.0, 0.0, 1.0, 0.05, 0.1, 0.0)), 0.05, 2);
     win_opacity_spin.set_halign(gtk4::Align::Start);
@@ -337,7 +368,8 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     );
     add_grid_row_col(&style_grid, 5, 2, "Window Border Color:", &win_border_color);
     add_grid_row_col(&style_grid, 6, 2, "Button Padding (px):", &btn_padding_spin);
-    add_grid_row_col(&style_grid, 7, 2, "Window Opacity:", &win_opacity_spin);
+    add_grid_row_col(&style_grid, 7, 2, "Button Spacing (px):", &btn_spacing_spin);
+    add_grid_row_col(&style_grid, 8, 2, "Window Opacity:", &win_opacity_spin);
 
     let style_frame = make_bold_frame("Colors & Button Styling");
     style_frame.set_child(Some(&style_grid));
@@ -487,6 +519,13 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
         btn_radius_spin,
         win_radius_spin,
         btn_padding_spin,
+        btn_spacing_spin,
+        title_font_spin,
+        desc_font_spin,
+        header_bg_enabled_switch,
+        header_bg_color,
+        header_radius_spin,
+        header_opacity_spin,
         win_opacity_spin,
         bg_opacity_spin,
         font_dropdown,
@@ -816,6 +855,17 @@ fn populate_editor(w: &EditorWidgets, cfg: &ChordwayConfig) {
         0.0
     });
     w.btn_padding_spin.set_value(cfg.theme.button_padding as f64);
+    w.btn_spacing_spin.set_value(cfg.theme.button_spacing as f64);
+    w.title_font_spin.set_value(cfg.theme.title_font_size as f64);
+    w.desc_font_spin
+        .set_value(cfg.theme.description_font_size as f64);
+    w.header_bg_enabled_switch
+        .set_active(cfg.theme.header_background_enabled);
+    set_color_btn(&w.header_bg_color, &cfg.theme.header_background);
+    w.header_radius_spin
+        .set_value(cfg.theme.header_radius as f64);
+    w.header_opacity_spin
+        .set_value(cfg.theme.header_background_opacity);
     w.win_opacity_spin.set_value(cfg.theme.window_opacity);
     w.bg_opacity_spin.set_value(cfg.theme.background_opacity);
     let font_idx = cfg
@@ -991,6 +1041,13 @@ fn collect_config(w: &EditorWidgets) -> ChordwayConfig {
             border_radius: w.btn_radius_spin.value() as u32,
             window_radius: w.win_radius_spin.value() as u32,
             button_padding: w.btn_padding_spin.value() as u32,
+            button_spacing: w.btn_spacing_spin.value() as u32,
+            title_font_size: w.title_font_spin.value() as u32,
+            description_font_size: w.desc_font_spin.value() as u32,
+            header_background_enabled: w.header_bg_enabled_switch.is_active(),
+            header_background: get_color_hex(&w.header_bg_color),
+            header_background_opacity: w.header_opacity_spin.value(),
+            header_radius: w.header_radius_spin.value() as u32,
             window_opacity: w.win_opacity_spin.value(),
             background_opacity: w.bg_opacity_spin.value(),
             font_family: {
@@ -1432,6 +1489,7 @@ fn wire_live_preview_signals(w: &Rc<EditorWidgets>) {
         &w.btn_text_color,
         &w.border_color,
         &w.win_border_color,
+        &w.header_bg_color,
     ] {
         let w = w.clone();
         color_btn.connect_rgba_notify(move |_| refresh_live_preview(&w));
@@ -1444,11 +1502,22 @@ fn wire_live_preview_signals(w: &Rc<EditorWidgets>) {
         &w.btn_radius_spin,
         &w.win_radius_spin,
         &w.btn_padding_spin,
+        &w.btn_spacing_spin,
+        &w.title_font_spin,
+        &w.desc_font_spin,
+        &w.header_radius_spin,
+        &w.header_opacity_spin,
         &w.win_opacity_spin,
         &w.bg_opacity_spin,
     ] {
         let w = w.clone();
         spin.connect_value_changed(move |_| refresh_live_preview(&w));
+    }
+
+    {
+        let w_cb = w.clone();
+        w.header_bg_enabled_switch
+            .connect_active_notify(move |_| refresh_live_preview(&w_cb));
     }
 
     for entry in [
@@ -1542,13 +1611,17 @@ fn open_live_preview(
     let container = GtkBox::new(Orientation::Vertical, 6);
     container.add_css_class("chordway-container");
 
+    let header_box = GtkBox::new(Orientation::Vertical, 2);
+    header_box.add_css_class("chordway-header");
+
     let title_label = Label::new(None);
     title_label.add_css_class("chordway-title");
-    container.append(&title_label);
+    header_box.append(&title_label);
 
     let subtitle_label = Label::new(None);
     subtitle_label.add_css_class("chordway-subtitle");
-    container.append(&subtitle_label);
+    header_box.append(&subtitle_label);
+    container.append(&header_box);
 
     let grid_host = GtkBox::new(Orientation::Vertical, 0);
     container.append(&grid_host);
@@ -1636,13 +1709,14 @@ fn refresh_live_preview(w: &EditorWidgets) {
     };
 
     let cols = cfg.columns.max(1);
+    let spacing = cfg.theme.button_spacing;
     let flow = FlowBox::builder()
         .selection_mode(SelectionMode::None)
         .homogeneous(true)
         .max_children_per_line(cols)
         .min_children_per_line(cols)
-        .row_spacing(10)
-        .column_spacing(12)
+        .row_spacing(spacing)
+        .column_spacing(spacing)
         .build();
     for text in items {
         let btn = Button::with_label(&text);

@@ -332,13 +332,17 @@ fn populate_popup_window(
     let container = GtkBox::new(Orientation::Vertical, 6);
     container.add_css_class("chordway-container");
 
+    let header_box = GtkBox::new(Orientation::Vertical, 2);
+    header_box.add_css_class("chordway-header");
+
     let title_label = Label::new(Some(&config.title));
     title_label.add_css_class("chordway-title");
-    container.append(&title_label);
+    header_box.append(&title_label);
 
     let subtitle_label = Label::new(Some(&config.description));
     subtitle_label.add_css_class("chordway-subtitle");
-    container.append(&subtitle_label);
+    header_box.append(&subtitle_label);
+    container.append(&header_box);
 
     let current_mode = Rc::new(Cell::new(ModifierMode::Normal));
     let button_entries: Rc<Vec<ButtonEntry>> = Rc::new({
@@ -363,6 +367,7 @@ fn populate_popup_window(
             let flow = create_button_grid(
                 &primary_items,
                 config.columns.max(1),
+                config.theme.button_spacing,
                 &config.theme.highlight_color,
                 &current_mode,
                 &dismiss,
@@ -383,6 +388,7 @@ fn populate_popup_window(
             let flow = create_button_grid(
                 &special_items,
                 config.columns.max(1),
+                config.theme.button_spacing,
                 &config.theme.highlight_color,
                 &current_mode,
                 &dismiss,
@@ -528,6 +534,7 @@ fn populate_popup_window(
 fn create_button_grid(
     items: &[BindItem],
     columns: u32,
+    spacing: u32,
     highlight_color: &str,
     current_mode: &Rc<Cell<ModifierMode>>,
     dismiss: &Rc<dyn Fn()>,
@@ -538,8 +545,8 @@ fn create_button_grid(
         .homogeneous(true)
         .max_children_per_line(columns)
         .min_children_per_line(columns)
-        .row_spacing(10)
-        .column_spacing(12)
+        .row_spacing(spacing)
+        .column_spacing(spacing)
         .build();
     flow.set_can_focus(false);
 
