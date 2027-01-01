@@ -1290,7 +1290,9 @@ fn markdown_to_pango(md: &str) -> String {
             out.push(format!("<tt>  {esc}</tt>"));
             continue;
         }
-        if let Some(rest) = line.strip_prefix("### ") {
+        if trimmed.starts_with("![") || trimmed.starts_with("|") {
+            continue;
+        } else if let Some(rest) = line.strip_prefix("### ") {
             out.push(format!(
                 "\n<span size=\"large\" weight=\"bold\">{}</span>",
                 inline_md_to_pango(rest)

@@ -4,6 +4,20 @@ A native Wayland keybind menu and bind generator inspired by Rofi and Neovim's `
 
 The advantages come from the fact this sets you up so you don't have to memorize a lot of key bindings. When you press printscreen, you typically take a screenshot of your desktop, then some combo allows you to takea regional based screenshot. Then if you have OCR set up to grab text that would have its own etc etc. Instead you can set this to 1 keybind, then select the option.
 
+## Screenshots
+
+### Menu Examples
+
+| Workspaces | Hyprland Special Workspaces | Screenshots & OCR | Color Picker |
+| :---: | :---: | :---: | :---: |
+| ![Workspaces menu](assets/screenshots/workspaces.jpg) | ![Hyprland Special Workspaces menu](assets/screenshots/workspaces-special.jpg) | ![Screenshots menu](assets/screenshots/screenshots.jpg) | ![Color Picker menu](assets/screenshots/color-picker.png) |
+
+### Bind Generator & Editor
+
+![Editor General and Style](assets/screenshots/editor-1.png)
+
+![Editor Binds Tab](assets/screenshots/editor-2.png)
+
 ## Installation
 
 ### Prerequisites
