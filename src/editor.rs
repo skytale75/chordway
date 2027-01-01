@@ -1,6 +1,6 @@
 use crate::config::{
     BindItem, ChordwayConfig, ThemeConfig, WorkspaceProvider, WorkspacesConfig,
-    config_path_for_name, default_config_dir, list_configs,
+    config_path_for_name, default_config_dir, default_workspaces_filename, detect_wm, list_configs,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -28,6 +28,50 @@ struct BindRowWidgets {
     show_key: CheckButton,
 }
 
+#[derive(Clone)]
+struct ProviderPanel {
+    enabled_switch: Switch,
+    grid: Grid,
+    numbered_switch: Switch,
+    count_spin: SpinButton,
+    special_switch: Switch,
+    special_title_entry: Entry,
+    default_special_title: &'static str,
+}
+
+impl ProviderPanel {
+    fn reset_defaults(&self) {
+        self.enabled_switch.set_active(false);
+        self.grid.set_visible(false);
+        self.numbered_switch.set_active(true);
+        self.count_spin.set_value(9.0);
+        self.special_switch.set_active(true);
+        self.special_title_entry.set_text(self.default_special_title);
+    }
+
+    fn apply_config(&self, ws: &WorkspacesConfig) {
+        self.enabled_switch.set_active(ws.enabled);
+        self.grid.set_visible(ws.enabled);
+        self.numbered_switch.set_active(ws.show_numbered);
+        self.count_spin.set_value(ws.numbered_count as f64);
+        self.special_switch.set_active(ws.show_special);
+        self.special_title_entry.set_text(&ws.special_title);
+    }
+
+    fn to_config(&self, provider: WorkspaceProvider) -> WorkspacesConfig {
+        let mut ws = WorkspacesConfig::for_provider(provider);
+        ws.enabled = true;
+        ws.show_numbered = self.numbered_switch.is_active();
+        ws.numbered_count = self.count_spin.value() as u32;
+        ws.show_special = self.special_switch.is_active();
+        let st = self.special_title_entry.text().trim().to_string();
+        if !st.is_empty() {
+            ws.special_title = st;
+        }
+        ws
+    }
+}
+
 struct EditorWidgets {
     config_dropdown: DropDown,
     dropdown_paths: Rc<RefCell<Vec<PathBuf>>>,
@@ -52,10 +96,8 @@ struct EditorWidgets {
     border_color: ColorDialogButton,
     win_border_color: ColorDialogButton,
 
-    border_switch: Switch,
     border_width_spin: SpinButton,
     win_border_width_spin: SpinButton,
-    rounded_switch: Switch,
     btn_radius_spin: SpinButton,
     win_radius_spin: SpinButton,
     win_opacity_spin: SpinButton,
@@ -63,19 +105,7 @@ struct EditorWidgets {
     font_dropdown: DropDown,
     font_families: Vec<String>,
 
-    ws_enabled_switch: Switch,
-    ws_grid: Grid,
-    ws_numbered_switch: Switch,
-    ws_count_spin: SpinButton,
-    ws_special_switch: Switch,
-    ws_special_title_entry: Entry,
-
-    mango_ws_enabled_switch: Switch,
-    mango_ws_grid: Grid,
-    mango_ws_numbered_switch: Switch,
-    mango_ws_count_spin: SpinButton,
-    mango_ws_scratchpads_switch: Switch,
-    mango_ws_scratchpads_title_entry: Entry,
+    providers: Vec<(WorkspaceProvider, ProviderPanel)>,
 
     binds_box: GtkBox,
     bind_rows: Rc<RefCell<Vec<BindRowWidgets>>>,
@@ -103,15 +133,16 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
         .build();
     window.set_icon_name(Some("chordway"));
 
+    let detected_wm = detect_wm();
     let default_path = initial_path
         .clone()
-        .unwrap_or_else(|| default_config_dir().join("workspaces.toml"));
+        .unwrap_or_else(|| default_config_dir().join(default_workspaces_filename(detected_wm)));
 
     let initial_cfg = if default_path.exists() {
         ChordwayConfig::load_from_file(&default_path)
-            .unwrap_or_else(|_| ChordwayConfig::workspaces_preset())
+            .unwrap_or_else(|_| ChordwayConfig::preset_for_provider(detected_wm))
     } else {
-        ChordwayConfig::workspaces_preset()
+        ChordwayConfig::preset_for_provider(detected_wm)
     };
 
     let root = GtkBox::new(Orientation::Vertical, 10);
@@ -123,9 +154,9 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     // Top bar: 2 compact rows (config switcher/actions + file path)
     let top_row1 = GtkBox::new(Orientation::Horizontal, 8);
     let config_dropdown = DropDown::from_strings(&[]);
-    let new_btn = Button::with_label("+ New Config");
-    let save_btn = Button::with_label("Save Executable");
-    let test_btn = Button::with_label("Test Popup");
+    let new_btn = Button::with_label("+ New Bind");
+    let save_btn = Button::with_label("Save Changes");
+    let test_btn = Button::with_label("Test Config");
 
     top_row1.append(&Label::new(Some("Configs:")));
     top_row1.append(&config_dropdown);
@@ -143,14 +174,17 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
         .hexpand(true)
         .build();
     let load_btn = Button::with_label("Load");
-    let preset_ws_btn = Button::with_label("Hyprland Preset");
-    let preset_mango_ws_btn = Button::with_label("MangoWM Preset");
+    let presets_dropdown = DropDown::from_strings(&[
+        "Presets",
+        "Hyprland Preset",
+        "MangoWM Preset",
+        "Niri Preset",
+    ]);
 
     top_row2.append(&Label::new(Some("Path:")));
     top_row2.append(&path_entry);
     top_row2.append(&load_btn);
-    top_row2.append(&preset_ws_btn);
-    top_row2.append(&preset_mango_ws_btn);
+    top_row2.append(&presets_dropdown);
     root.append(&top_row2);
 
     let status_label = Label::new(Some("Ready. Configs are saved with +x permissions."));
@@ -222,16 +256,12 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     let border_color = make_color_btn();
     let win_border_color = make_color_btn();
 
-    let border_switch = Switch::new();
-    border_switch.set_halign(gtk4::Align::Start);
     let border_width_spin =
         SpinButton::new(Some(&Adjustment::new(2.0, 0.0, 12.0, 1.0, 1.0, 0.0)), 1.0, 0);
     border_width_spin.set_halign(gtk4::Align::Start);
     let win_border_width_spin =
         SpinButton::new(Some(&Adjustment::new(2.0, 0.0, 12.0, 1.0, 1.0, 0.0)), 1.0, 0);
     win_border_width_spin.set_halign(gtk4::Align::Start);
-    let rounded_switch = Switch::new();
-    rounded_switch.set_halign(gtk4::Align::Start);
     let btn_radius_spin =
         SpinButton::new(Some(&Adjustment::new(10.0, 0.0, 32.0, 1.0, 1.0, 0.0)), 1.0, 0);
     btn_radius_spin.set_halign(gtk4::Align::Start);
@@ -255,6 +285,7 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     )));
     font_dropdown.set_enable_search(true);
     font_dropdown.set_halign(gtk4::Align::Start);
+    configure_font_dropdown_preview(&font_dropdown);
 
     // Left column (cols 0-1): Colors
     add_grid_row_col(&style_grid, 0, 0, "Background (Normal):", &bg_color);
@@ -268,59 +299,64 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     add_grid_row_col(&style_grid, 8, 0, "Background Opacity:", &bg_opacity_spin);
 
     // Right column (cols 2-3): Borders & Corners
-    add_grid_row_col(&style_grid, 0, 2, "Border Enabled:", &border_switch);
-    add_grid_row_col(&style_grid, 1, 2, "Border Width (px):", &border_width_spin);
-    add_grid_row_col(&style_grid, 2, 2, "Border Color:", &border_color);
-    add_grid_row_col(&style_grid, 3, 2, "Rounded Corners:", &rounded_switch);
-    add_grid_row_col(&style_grid, 4, 2, "Button Radius (px):", &btn_radius_spin);
-    add_grid_row_col(&style_grid, 5, 2, "Window Radius (px):", &win_radius_spin);
     add_grid_row_col(
         &style_grid,
-        6,
+        0,
+        2,
+        "Button Border Width (px):",
+        &border_width_spin,
+    );
+    add_grid_row_col(&style_grid, 1, 2, "Button Border Color:", &border_color);
+    add_grid_row_col(&style_grid, 2, 2, "Button Radius (px):", &btn_radius_spin);
+    add_grid_row_col(&style_grid, 3, 2, "Window Radius (px):", &win_radius_spin);
+    add_grid_row_col(
+        &style_grid,
+        4,
         2,
         "Window Border Width (px):",
         &win_border_width_spin,
     );
-    add_grid_row_col(&style_grid, 7, 2, "Window Border Color:", &win_border_color);
-    add_grid_row_col(&style_grid, 8, 2, "Window Opacity:", &win_opacity_spin);
+    add_grid_row_col(&style_grid, 5, 2, "Window Border Color:", &win_border_color);
+    add_grid_row_col(&style_grid, 6, 2, "Window Opacity:", &win_opacity_spin);
 
     let style_frame = make_bold_frame("Colors & Button Styling");
     style_frame.set_child(Some(&style_grid));
     content.append(&style_frame);
 
-    // 3. Hyprland Workspaces Provider (toggle in header, collapsible 2-column grid)
-    let (
-        ws_frame,
-        ws_enabled_switch,
-        ws_grid,
-        ws_numbered_switch,
-        ws_count_spin,
-        ws_special_switch,
-        ws_special_title_entry,
-        convert_ws_btn,
-    ) = build_provider_section(
-        "Hyprland Workspaces Provider",
-        "Show Special:",
-        "Special Title:",
-    );
-    content.append(&ws_frame);
+    // 3-5. Workspaces Providers (Hyprland, MangoWM, Niri)
+    let provider_specs = [
+        (
+            WorkspaceProvider::Hyprland,
+            "Hyprland Workspaces Provider",
+            "Show Special:",
+            "Special Title:",
+            "Special Workspaces",
+        ),
+        (
+            WorkspaceProvider::MangoWm,
+            "Mango Workspaces Provider",
+            "Show Scratchpads:",
+            "Scratchpads Title:",
+            "Scratchpads",
+        ),
+        (
+            WorkspaceProvider::Niri,
+            "Niri Workspaces Provider",
+            "Show Named:",
+            "Named Title:",
+            "Named Workspaces",
+        ),
+    ];
 
-    // 4. Mango Workspaces Provider (toggle in header, collapsible 2-column grid)
-    let (
-        mango_ws_frame,
-        mango_ws_enabled_switch,
-        mango_ws_grid,
-        mango_ws_numbered_switch,
-        mango_ws_count_spin,
-        mango_ws_scratchpads_switch,
-        mango_ws_scratchpads_title_entry,
-        convert_mango_ws_btn,
-    ) = build_provider_section(
-        "Mango Workspaces Provider",
-        "Show Scratchpads:",
-        "Scratchpads Title:",
-    );
-    content.append(&mango_ws_frame);
+    let mut providers = Vec::with_capacity(provider_specs.len());
+    let mut convert_buttons = Vec::with_capacity(provider_specs.len());
+    for (provider, title, special_lbl, title_lbl, default_special_title) in provider_specs {
+        let (frame, panel, convert_btn) =
+            build_provider_section(title, special_lbl, title_lbl, default_special_title);
+        content.append(&frame);
+        providers.push((provider, panel));
+        convert_buttons.push((provider, convert_btn));
+    }
 
     general_scrolled.set_child(Some(&content));
     notebook.append_page(&general_scrolled, Some(&Label::new(Some("General & Style"))));
@@ -372,6 +408,10 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     binds_tab.append(&binds_scrolled);
 
     notebook.append_page(&binds_tab, Some(&Label::new(Some("Binds"))));
+
+    // Tab 3: About
+    let about_tab = build_about_tab();
+    notebook.append_page(&about_tab, Some(&Label::new(Some("About"))));
     root.append(&notebook);
 
     // 5. WM Keybind Command Output with WM Format selector
@@ -385,9 +425,11 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     let wm_bar = GtkBox::new(Orientation::Horizontal, 8);
     let wm_format_dropdown =
         DropDown::from_strings(&["Hyprlua", "Hyprland (.conf)", "Niri (.kdl)", "MangoWM"]);
-    if std::env::var_os("NIRI_SOCKET").is_some() {
-        wm_format_dropdown.set_selected(2);
-    }
+    wm_format_dropdown.set_selected(match detected_wm {
+        WorkspaceProvider::Hyprland => 0,
+        WorkspaceProvider::Niri => 2,
+        WorkspaceProvider::MangoWm => 3,
+    });
     let wm_snippet_entry = Entry::builder().editable(false).hexpand(true).build();
     let copy_btn = Button::with_label("Copy Command");
     wm_bar.append(&Label::new(Some("WM Keybind:")));
@@ -418,28 +460,15 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
         btn_text_color,
         border_color,
         win_border_color,
-        border_switch,
         border_width_spin,
         win_border_width_spin,
-        rounded_switch,
         btn_radius_spin,
         win_radius_spin,
         win_opacity_spin,
         bg_opacity_spin,
         font_dropdown,
         font_families,
-        ws_enabled_switch,
-        ws_grid,
-        ws_numbered_switch,
-        ws_count_spin,
-        ws_special_switch,
-        ws_special_title_entry,
-        mango_ws_enabled_switch,
-        mango_ws_grid,
-        mango_ws_numbered_switch,
-        mango_ws_count_spin,
-        mango_ws_scratchpads_switch,
-        mango_ws_scratchpads_title_entry,
+        providers,
         binds_box,
         bind_rows: Rc::new(RefCell::new(Vec::new())),
     });
@@ -448,54 +477,35 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     refresh_config_dropdown(&widgets, Some(&default_path));
     update_wm_snippet(&widgets);
 
-    // Wire Hyprland & Mango Workspaces Provider toggles (mutually exclusive)
-    {
+    // Wire Workspaces Provider toggles (mutually exclusive) & Convert buttons
+    for (idx, (provider, panel)) in widgets.providers.iter().enumerate() {
         let w = widgets.clone();
-        widgets.ws_enabled_switch.connect_active_notify(move |sw| {
+        let grid = panel.grid.clone();
+        panel.enabled_switch.connect_active_notify(move |sw| {
             let active = sw.is_active();
-            w.ws_grid.set_visible(active);
-            if active && w.mango_ws_enabled_switch.is_active() {
-                w.mango_ws_enabled_switch.set_active(false);
+            grid.set_visible(active);
+            if active {
+                for (other_idx, (_, other_panel)) in w.providers.iter().enumerate() {
+                    if other_idx != idx && other_panel.enabled_switch.is_active() {
+                        other_panel.enabled_switch.set_active(false);
+                    }
+                }
             }
         });
-    }
-    {
-        let w = widgets.clone();
-        widgets
-            .mango_ws_enabled_switch
-            .connect_active_notify(move |sw| {
-                let active = sw.is_active();
-                w.mango_ws_grid.set_visible(active);
-                if active && w.ws_enabled_switch.is_active() {
-                    w.ws_enabled_switch.set_active(false);
-                }
-            });
-    }
 
-    // Wire Convert Numbered -> Binds buttons
-    {
         let w = widgets.clone();
         let nb = notebook.clone();
-        convert_ws_btn.connect_clicked(move |_| {
+        let count_spin = panel.count_spin.clone();
+        let numbered_switch = panel.numbered_switch.clone();
+        let p = *provider;
+        let (_, convert_btn) = &convert_buttons[idx];
+        convert_btn.connect_clicked(move |_| {
             convert_numbered_to_binds(
                 &w,
                 &nb,
-                w.ws_count_spin.value() as u32,
-                &w.ws_numbered_switch,
-                &WorkspacesConfig::default(),
-            );
-        });
-    }
-    {
-        let w = widgets.clone();
-        let nb = notebook.clone();
-        convert_mango_ws_btn.connect_clicked(move |_| {
-            convert_numbered_to_binds(
-                &w,
-                &nb,
-                w.mango_ws_count_spin.value() as u32,
-                &w.mango_ws_numbered_switch,
-                &WorkspacesConfig::mangowm(),
+                count_spin.value() as u32,
+                &numbered_switch,
+                &WorkspacesConfig::for_provider(p),
             );
         });
     }
@@ -584,19 +594,30 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
         });
     }
 
-    // Wire Workspaces Presets
+    // Wire Workspaces Presets dropdown
     {
         let w = widgets.clone();
-        preset_ws_btn.connect_clicked(move |_| {
-            populate_editor(&w, &ChordwayConfig::workspaces_preset());
-            w.status_label.set_text("Loaded Hyprland Workspaces preset.");
-        });
-    }
-    {
-        let w = widgets.clone();
-        preset_mango_ws_btn.connect_clicked(move |_| {
-            populate_editor(&w, &ChordwayConfig::mangowm_workspaces_preset());
-            w.status_label.set_text("Loaded MangoWM Workspaces preset.");
+        presets_dropdown.connect_selected_notify(move |dd| {
+            let idx = dd.selected();
+            if idx == 0 {
+                return;
+            }
+            match idx {
+                1 => {
+                    populate_editor(&w, &ChordwayConfig::workspaces_preset());
+                    w.status_label.set_text("Loaded Hyprland Workspaces preset.");
+                }
+                2 => {
+                    populate_editor(&w, &ChordwayConfig::mangowm_workspaces_preset());
+                    w.status_label.set_text("Loaded MangoWM Workspaces preset.");
+                }
+                3 => {
+                    populate_editor(&w, &ChordwayConfig::niri_workspaces_preset());
+                    w.status_label.set_text("Loaded Niri Workspaces preset.");
+                }
+                _ => {}
+            }
+            dd.set_selected(0);
         });
     }
 
@@ -731,13 +752,23 @@ fn populate_editor(w: &EditorWidgets, cfg: &ChordwayConfig) {
     set_color_btn(&w.border_color, &cfg.theme.border_color);
     set_color_btn(&w.win_border_color, &cfg.theme.window_border_color);
 
-    w.border_switch.set_active(cfg.theme.border_enabled);
-    w.border_width_spin.set_value(cfg.theme.border_width as f64);
+    w.border_width_spin.set_value(if cfg.theme.border_enabled {
+        cfg.theme.border_width as f64
+    } else {
+        0.0
+    });
     w.win_border_width_spin
         .set_value(cfg.theme.window_border_width as f64);
-    w.rounded_switch.set_active(cfg.theme.rounded);
-    w.btn_radius_spin.set_value(cfg.theme.border_radius as f64);
-    w.win_radius_spin.set_value(cfg.theme.window_radius as f64);
+    w.btn_radius_spin.set_value(if cfg.theme.rounded {
+        cfg.theme.border_radius as f64
+    } else {
+        0.0
+    });
+    w.win_radius_spin.set_value(if cfg.theme.rounded {
+        cfg.theme.window_radius as f64
+    } else {
+        0.0
+    });
     w.win_opacity_spin.set_value(cfg.theme.window_opacity);
     w.bg_opacity_spin.set_value(cfg.theme.background_opacity);
     let font_idx = cfg
@@ -749,40 +780,15 @@ fn populate_editor(w: &EditorWidgets, cfg: &ChordwayConfig) {
         .unwrap_or(0);
     w.font_dropdown.set_selected(font_idx as u32);
 
-    // Reset both provider panels to defaults first, then activate whichever is configured
-    w.ws_enabled_switch.set_active(false);
-    w.ws_grid.set_visible(false);
-    w.ws_numbered_switch.set_active(true);
-    w.ws_count_spin.set_value(9.0);
-    w.ws_special_switch.set_active(true);
-    w.ws_special_title_entry.set_text("Special Workspaces");
+    // Reset all provider panels to defaults first, then activate whichever is configured
+    for (_, panel) in &w.providers {
+        panel.reset_defaults();
+    }
 
-    w.mango_ws_enabled_switch.set_active(false);
-    w.mango_ws_grid.set_visible(false);
-    w.mango_ws_numbered_switch.set_active(true);
-    w.mango_ws_count_spin.set_value(9.0);
-    w.mango_ws_scratchpads_switch.set_active(true);
-    w.mango_ws_scratchpads_title_entry.set_text("Scratchpads");
-
-    if let Some(ws) = &cfg.workspaces {
-        match ws.provider {
-            WorkspaceProvider::Hyprland => {
-                w.ws_enabled_switch.set_active(ws.enabled);
-                w.ws_grid.set_visible(ws.enabled);
-                w.ws_numbered_switch.set_active(ws.show_numbered);
-                w.ws_count_spin.set_value(ws.numbered_count as f64);
-                w.ws_special_switch.set_active(ws.show_special);
-                w.ws_special_title_entry.set_text(&ws.special_title);
-            }
-            WorkspaceProvider::MangoWm => {
-                w.mango_ws_enabled_switch.set_active(ws.enabled);
-                w.mango_ws_grid.set_visible(ws.enabled);
-                w.mango_ws_numbered_switch.set_active(ws.show_numbered);
-                w.mango_ws_count_spin.set_value(ws.numbered_count as f64);
-                w.mango_ws_scratchpads_switch.set_active(ws.show_special);
-                w.mango_ws_scratchpads_title_entry.set_text(&ws.special_title);
-            }
-        }
+    if let Some(ws) = &cfg.workspaces
+        && let Some((_, panel)) = w.providers.iter().find(|(p, _)| *p == ws.provider)
+    {
+        panel.apply_config(ws);
     }
 
     // Rebuild bind rows
@@ -907,35 +913,11 @@ fn collect_config(w: &EditorWidgets) -> ChordwayConfig {
         })
         .collect();
 
-    let workspaces = if w.mango_ws_enabled_switch.is_active() {
-        let mut ws = WorkspacesConfig::mangowm();
-        ws.enabled = true;
-        ws.show_numbered = w.mango_ws_numbered_switch.is_active();
-        ws.numbered_count = w.mango_ws_count_spin.value() as u32;
-        ws.show_special = w.mango_ws_scratchpads_switch.is_active();
-        let st = w
-            .mango_ws_scratchpads_title_entry
-            .text()
-            .trim()
-            .to_string();
-        if !st.is_empty() {
-            ws.special_title = st;
-        }
-        Some(ws)
-    } else if w.ws_enabled_switch.is_active() {
-        let mut ws = WorkspacesConfig::default();
-        ws.enabled = true;
-        ws.show_numbered = w.ws_numbered_switch.is_active();
-        ws.numbered_count = w.ws_count_spin.value() as u32;
-        ws.show_special = w.ws_special_switch.is_active();
-        let st = w.ws_special_title_entry.text().trim().to_string();
-        if !st.is_empty() {
-            ws.special_title = st;
-        }
-        Some(ws)
-    } else {
-        None
-    };
+    let workspaces = w
+        .providers
+        .iter()
+        .find(|(_, panel)| panel.enabled_switch.is_active())
+        .map(|(provider, panel)| panel.to_config(*provider));
 
     ChordwayConfig {
         title: w.title_entry.text().trim().to_string(),
@@ -951,12 +933,12 @@ fn collect_config(w: &EditorWidgets) -> ChordwayConfig {
             highlight_color: get_color_hex(&w.highlight_color),
             button_background: get_color_hex(&w.btn_bg_color),
             button_text_color: get_color_hex(&w.btn_text_color),
-            border_enabled: w.border_switch.is_active(),
+            border_enabled: w.border_width_spin.value() as u32 > 0,
             border_width: w.border_width_spin.value() as u32,
             border_color: get_color_hex(&w.border_color),
             window_border_width: w.win_border_width_spin.value() as u32,
             window_border_color: get_color_hex(&w.win_border_color),
-            rounded: w.rounded_switch.is_active(),
+            rounded: w.btn_radius_spin.value() as u32 > 0 || w.win_radius_spin.value() as u32 > 0,
             border_radius: w.btn_radius_spin.value() as u32,
             window_radius: w.win_radius_spin.value() as u32,
             window_opacity: w.win_opacity_spin.value(),
@@ -1033,6 +1015,7 @@ fn show_new_config_dialog(parent: &ApplicationWindow, w: &Rc<EditorWidgets>) {
         "Custom Binds",
         "Hyprland Workspaces",
         "MangoWM Workspaces",
+        "Niri Workspaces",
     ]);
 
     let form = Grid::builder().row_spacing(8).column_spacing(10).build();
@@ -1079,6 +1062,7 @@ fn show_new_config_dialog(parent: &ApplicationWindow, w: &Rc<EditorWidgets>) {
             let preset = match template_dd.selected() {
                 1 => ChordwayConfig::workspaces_preset(),
                 2 => ChordwayConfig::mangowm_workspaces_preset(),
+                3 => ChordwayConfig::niri_workspaces_preset(),
                 _ => ChordwayConfig::blank_preset(raw_name.trim_end_matches(".toml")),
             };
 
@@ -1101,22 +1085,13 @@ fn show_new_config_dialog(parent: &ApplicationWindow, w: &Rc<EditorWidgets>) {
     dialog.present();
 }
 
-/// Builds a collapsible workspaces provider section (Hyprland or MangoWM) with consistent layout.
-#[allow(clippy::type_complexity)]
+/// Builds a collapsible workspaces provider section (Hyprland, MangoWM, or Niri) with consistent layout.
 fn build_provider_section(
     title: &str,
     special_toggle_label: &str,
     special_title_label: &str,
-) -> (
-    Frame,
-    Switch,
-    Grid,
-    Switch,
-    SpinButton,
-    Switch,
-    Entry,
-    Button,
-) {
+    default_special_title: &'static str,
+) -> (Frame, ProviderPanel, Button) {
     let grid = Grid::builder().row_spacing(6).column_spacing(16).build();
     grid.set_margin_top(8);
     grid.set_margin_bottom(8);
@@ -1153,16 +1128,17 @@ fn build_provider_section(
     frame.set_label_widget(Some(&header));
     frame.set_child(Some(&grid));
 
-    (
-        frame,
+    let panel = ProviderPanel {
         enabled_switch,
         grid,
         numbered_switch,
         count_spin,
         special_switch,
         special_title_entry,
-        convert_btn,
-    )
+        default_special_title,
+    };
+
+    (frame, panel, convert_btn)
 }
 
 fn convert_numbered_to_binds(
@@ -1194,4 +1170,203 @@ fn convert_numbered_to_binds(
     nb.set_current_page(Some(1));
     w.status_label
         .set_text("Generated workspace binds. Customize their names in the Binds tab!");
+}
+
+/// Renders each font item in the dropdown list with a live `AaBbCc 123` preview in that typeface.
+fn configure_font_dropdown_preview(dropdown: &DropDown) {
+    let button_factory = gtk4::SignalListItemFactory::new();
+    button_factory.connect_setup(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let label = Label::new(None);
+        label.set_xalign(0.0);
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        item.set_child(Some(&label));
+    });
+    button_factory.connect_bind(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let Some(str_obj) = item.item().and_downcast::<gtk4::StringObject>() else {
+            return;
+        };
+        let Some(label) = item.child().and_downcast::<Label>() else {
+            return;
+        };
+        let font_name = str_obj.string();
+        if font_name == "Default (System)" {
+            label.set_text(&font_name);
+        } else {
+            let escaped = glib::markup_escape_text(&font_name);
+            label.set_markup(&format!(
+                "<span font_family=\"{escaped}\">{escaped}</span>"
+            ));
+        }
+    });
+
+    let list_factory = gtk4::SignalListItemFactory::new();
+    list_factory.connect_setup(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let row = GtkBox::new(Orientation::Horizontal, 12);
+        let name_label = Label::new(None);
+        name_label.set_xalign(0.0);
+        name_label.set_hexpand(true);
+        let preview_label = Label::new(None);
+        preview_label.set_xalign(1.0);
+        row.append(&name_label);
+        row.append(&preview_label);
+        item.set_child(Some(&row));
+    });
+    list_factory.connect_bind(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let Some(str_obj) = item.item().and_downcast::<gtk4::StringObject>() else {
+            return;
+        };
+        let Some(row) = item.child().and_downcast::<GtkBox>() else {
+            return;
+        };
+        let Some(name_label) = row.first_child().and_downcast::<Label>() else {
+            return;
+        };
+        let Some(preview_label) = row.last_child().and_downcast::<Label>() else {
+            return;
+        };
+        let font_name = str_obj.string();
+        name_label.set_text(&font_name);
+        if font_name == "Default (System)" {
+            preview_label.set_text("AaBbCc 123");
+        } else {
+            let escaped = glib::markup_escape_text(&font_name);
+            preview_label.set_markup(&format!(
+                "<span font_family=\"{escaped}\">AaBbCc 123</span>"
+            ));
+        }
+    });
+
+    dropdown.set_factory(Some(&button_factory));
+    dropdown.set_list_factory(Some(&list_factory));
+}
+
+fn build_about_tab() -> ScrolledWindow {
+    let scrolled = ScrolledWindow::builder()
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+    let box_container = GtkBox::new(Orientation::Vertical, 8);
+    box_container.set_margin_top(14);
+    box_container.set_margin_bottom(14);
+    box_container.set_margin_start(16);
+    box_container.set_margin_end(16);
+
+    let label = Label::new(None);
+    label.set_xalign(0.0);
+    label.set_yalign(0.0);
+    label.set_wrap(true);
+    label.set_selectable(true);
+    label.set_markup(&markdown_to_pango(include_str!("../README.md")));
+
+    box_container.append(&label);
+    scrolled.set_child(Some(&box_container));
+    scrolled
+}
+
+fn markdown_to_pango(md: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_code = false;
+
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            let esc = glib::markup_escape_text(line);
+            out.push(format!("<tt>  {esc}</tt>"));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("### ") {
+            out.push(format!(
+                "\n<span size=\"large\" weight=\"bold\">{}</span>",
+                inline_md_to_pango(rest)
+            ));
+        } else if let Some(rest) = line.strip_prefix("## ") {
+            out.push(format!(
+                "\n<span size=\"x-large\" weight=\"bold\">{}</span>",
+                inline_md_to_pango(rest)
+            ));
+        } else if let Some(rest) = line.strip_prefix("# ") {
+            out.push(format!(
+                "<span size=\"xx-large\" weight=\"bold\">{}</span>",
+                inline_md_to_pango(rest)
+            ));
+        } else if let Some(rest) = line.strip_prefix("- ") {
+            out.push(format!("  • {}", inline_md_to_pango(rest)));
+        } else if trimmed.is_empty() {
+            out.push(String::new());
+        } else {
+            out.push(inline_md_to_pango(line));
+        }
+    }
+
+    out.join("\n")
+}
+
+fn inline_md_to_pango(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+
+    while !rest.is_empty() {
+        let next_code = rest.find('`');
+        let next_bold = rest.find("**");
+
+        if let Some(c) = next_code
+            && next_bold.is_none_or(|bi| c < bi)
+        {
+            out.push_str(&glib::markup_escape_text(&rest[..c]));
+            let after = &rest[c + 1..];
+            if let Some(end) = after.find('`') {
+                out.push_str("<tt>");
+                out.push_str(&glib::markup_escape_text(&after[..end]));
+                out.push_str("</tt>");
+                rest = &after[end + 1..];
+            } else {
+                out.push('`');
+                rest = after;
+            }
+        } else if let Some(b) = next_bold {
+            out.push_str(&glib::markup_escape_text(&rest[..b]));
+            let after = &rest[b + 2..];
+            if let Some(end) = after.find("**") {
+                out.push_str("<b>");
+                out.push_str(&glib::markup_escape_text(&after[..end]));
+                out.push_str("</b>");
+                rest = &after[end + 2..];
+            } else {
+                out.push_str("**");
+                rest = after;
+            }
+        } else {
+            out.push_str(&glib::markup_escape_text(rest));
+            break;
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readme_converts_to_valid_pango_markup() {
+        let markup = markdown_to_pango(include_str!("../README.md"));
+        assert!(gtk4::pango::parse_markup(&markup, '\0').is_ok());
+    }
 }

@@ -165,6 +165,7 @@ pub enum WorkspaceProvider {
     Hyprland,
     #[serde(alias = "mango")]
     MangoWm,
+    Niri,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,7 +196,7 @@ impl Default for WorkspacesConfig {
             special_title: "Special Workspaces".to_string(),
             normal_action: "hyprctl dispatch 'hl.dsp.focus({ workspace = {id} })'".to_string(),
             alt_action: "hyprctl dispatch 'hl.dsp.window.move({ workspace = {id} })'".to_string(),
-            shift_action: "hyprctl dispatch 'hl.dsp.window.move({ workspace = \"{id} silent\" })'"
+            shift_action: "hyprctl dispatch 'hl.dsp.window.move({ workspace = {id}, follow = false })'"
                 .to_string(),
             special_normal_action:
                 "hyprctl dispatch 'hl.dsp.workspace.toggle_special(\"{name}\")'".to_string(),
@@ -203,7 +204,7 @@ impl Default for WorkspacesConfig {
                 "hyprctl dispatch 'hl.dsp.window.move({ workspace = \"special:{name}\" })'"
                     .to_string(),
             special_shift_action:
-                "hyprctl dispatch 'hl.dsp.window.move({ workspace = \"special:{name} silent\" })'"
+                "hyprctl dispatch 'hl.dsp.window.move({ workspace = \"special:{name}\", follow = false })'"
                     .to_string(),
         }
     }
@@ -225,6 +226,35 @@ impl WorkspacesConfig {
             special_normal_action: "mmsg dispatch toggle_scratchpad client,{id}".to_string(),
             special_alt_action: "mmsg dispatch toggle_scratchpad client,{id}".to_string(),
             special_shift_action: "mmsg dispatch minimized client,{id}".to_string(),
+        }
+    }
+
+    /// Returns the default workspace provider config for Niri (numbered + named workspaces).
+    pub fn niri() -> Self {
+        Self {
+            provider: WorkspaceProvider::Niri,
+            enabled: true,
+            show_numbered: true,
+            numbered_count: 9,
+            show_special: true,
+            special_title: "Named Workspaces".to_string(),
+            normal_action: "niri msg action focus-workspace {id}".to_string(),
+            alt_action: "niri msg action move-window-to-workspace {id}".to_string(),
+            shift_action: "niri msg action move-window-to-workspace --focus false {id}"
+                .to_string(),
+            special_normal_action: "niri msg action focus-workspace \"{name}\"".to_string(),
+            special_alt_action: "niri msg action move-window-to-workspace \"{name}\"".to_string(),
+            special_shift_action:
+                "niri msg action move-window-to-workspace --focus false \"{name}\"".to_string(),
+        }
+    }
+
+    /// Returns the default workspace config for the given provider.
+    pub fn for_provider(provider: WorkspaceProvider) -> Self {
+        match provider {
+            WorkspaceProvider::Hyprland => Self::default(),
+            WorkspaceProvider::MangoWm => Self::mangowm(),
+            WorkspaceProvider::Niri => Self::niri(),
         }
     }
 }
@@ -303,6 +333,29 @@ impl ChordwayConfig {
         }
     }
 
+    /// Returns a sensible default preset for Niri workspaces.
+    pub fn niri_workspaces_preset() -> Self {
+        Self {
+            title: "Workspaces".to_string(),
+            description: "switch to...".to_string(),
+            alt_description: Some("move active window to...".to_string()),
+            shift_description: Some("move active window silently to...".to_string()),
+            columns: 3,
+            theme: ThemeConfig::default(),
+            workspaces: Some(WorkspacesConfig::niri()),
+            binds: Vec::new(),
+        }
+    }
+
+    /// Returns the default workspaces preset for the given provider.
+    pub fn preset_for_provider(provider: WorkspaceProvider) -> Self {
+        match provider {
+            WorkspaceProvider::Hyprland => Self::workspaces_preset(),
+            WorkspaceProvider::MangoWm => Self::mangowm_workspaces_preset(),
+            WorkspaceProvider::Niri => Self::niri_workspaces_preset(),
+        }
+    }
+
     /// Returns a starter preset for a new custom binds menu.
     pub fn blank_preset(title: &str) -> Self {
         Self {
@@ -345,14 +398,70 @@ pub fn default_config_dir() -> PathBuf {
         .join("chordway")
 }
 
-/// Ensures `~/.config/chordway/` exists and seeds `workspaces.toml` if missing.
+/// Detects the active Wayland compositor from environment variables.
+/// Falls back to `WorkspaceProvider::Hyprland` if none is recognized.
+pub fn detect_wm() -> WorkspaceProvider {
+    if std::env::var_os("NIRI_SOCKET").is_some() {
+        return WorkspaceProvider::Niri;
+    }
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        return WorkspaceProvider::Hyprland;
+    }
+    for var in ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"] {
+        if let Ok(val) = std::env::var(var) {
+            let lower = val.to_ascii_lowercase();
+            if lower.contains("niri") {
+                return WorkspaceProvider::Niri;
+            }
+            if lower.contains("mango") {
+                return WorkspaceProvider::MangoWm;
+            }
+            if lower.contains("hyprland") {
+                return WorkspaceProvider::Hyprland;
+            }
+        }
+    }
+    WorkspaceProvider::Hyprland
+}
+
+/// Returns the default workspace config filename for a given compositor.
+pub fn default_workspaces_filename(provider: WorkspaceProvider) -> &'static str {
+    match provider {
+        WorkspaceProvider::Hyprland => "workspaces.toml",
+        WorkspaceProvider::MangoWm => "MangoWorkspaces.toml",
+        WorkspaceProvider::Niri => "NiriWorkspaces.toml",
+    }
+}
+
+/// Creates `~/.config/chordway/` and populates missing default workspace configs
+/// for Hyprland, MangoWM, and Niri without overwriting existing files.
+pub fn install_default_configs(dir: &Path) -> Result<Vec<(PathBuf, bool)>, String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create directory {}: {e}", dir.display()))?;
+
+    let seeds = [
+        (WorkspaceProvider::Hyprland, "workspaces.toml"),
+        (WorkspaceProvider::MangoWm, "MangoWorkspaces.toml"),
+        (WorkspaceProvider::Niri, "NiriWorkspaces.toml"),
+    ];
+
+    let mut results = Vec::with_capacity(seeds.len());
+    for (provider, filename) in seeds {
+        let path = dir.join(filename);
+        if path.exists() {
+            results.push((path, false));
+        } else {
+            ChordwayConfig::preset_for_provider(provider).save_executable(&path)?;
+            results.push((path, true));
+        }
+    }
+    Ok(results)
+}
+
+/// Ensures `~/.config/chordway/` exists and seeds missing default workspace configs.
 pub fn ensure_config_dir() -> PathBuf {
     let dir = default_config_dir();
-    let _ = fs::create_dir_all(&dir);
-    let ws_path = dir.join("workspaces.toml");
-    if !ws_path.exists() {
-        let _ = ChordwayConfig::workspaces_preset().save_executable(&ws_path);
-    }
+    let _ = install_default_configs(&dir);
     dir
 }
 
@@ -431,5 +540,53 @@ mod tests {
         assert!(ws.show_special);
         assert_eq!(ws.special_title, "Scratchpads");
         assert_eq!(ws.numbered_count, 9);
+    }
+
+    #[test]
+    fn niri_preset_has_expected_commands() {
+        let niri = ChordwayConfig::niri_workspaces_preset();
+        let ws = niri.workspaces.expect("niri preset should have workspaces");
+        assert_eq!(ws.provider, WorkspaceProvider::Niri);
+        assert!(ws.enabled);
+        assert!(ws.show_numbered);
+        assert_eq!(ws.numbered_count, 9);
+        assert!(ws.show_special);
+        assert_eq!(ws.special_title, "Named Workspaces");
+        assert_eq!(ws.normal_action, "niri msg action focus-workspace {id}");
+        assert_eq!(
+            ws.alt_action,
+            "niri msg action move-window-to-workspace {id}"
+        );
+        assert_eq!(
+            ws.shift_action,
+            "niri msg action move-window-to-workspace --focus false {id}"
+        );
+    }
+
+    #[test]
+    fn install_default_configs_seeds_all_three_without_overwriting() {
+        let tmp = std::env::temp_dir().join(format!(
+            "chordway_install_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let first = install_default_configs(&tmp).expect("first install should succeed");
+        assert_eq!(first.len(), 3);
+        assert!(first.iter().all(|(_, created)| *created));
+        assert!(tmp.join("workspaces.toml").exists());
+        assert!(tmp.join("MangoWorkspaces.toml").exists());
+        assert!(tmp.join("NiriWorkspaces.toml").exists());
+
+        // Existing file should not be overwritten on second run
+        fs::write(tmp.join("workspaces.toml"), "custom = true\n").unwrap();
+        let second = install_default_configs(&tmp).expect("second install should succeed");
+        assert!(second.iter().all(|(_, created)| !*created));
+        assert_eq!(
+            fs::read_to_string(tmp.join("workspaces.toml")).unwrap(),
+            "custom = true\n"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -10,14 +10,198 @@ use gtk4::{
 };
 use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::time::SystemTime;
 
 struct ButtonEntry {
     item: BindItem,
     label_widget: Label,
+}
+
+struct ActivePopup {
+    window: ApplicationWindow,
+    provider: CssProvider,
+    container: Option<GtkBox>,
+    subtitle_label: Option<Label>,
+    config: Option<ChordwayConfig>,
+    entries: Rc<Vec<ButtonEntry>>,
+    current_mode: Rc<Cell<ModifierMode>>,
+    current_path: Option<PathBuf>,
+    current_mtime: Option<SystemTime>,
+    key_controller: Option<EventControllerKey>,
+}
+
+/// Sends an open/toggle request to a running `chordway daemon` if available.
+pub fn try_open_via_daemon(path: &Path) -> bool {
+    let sock_path = daemon_socket_path();
+    let Ok(mut stream) = UnixStream::connect(&sock_path) else {
+        return false;
+    };
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    writeln!(stream, "{}", abs.display()).is_ok()
+}
+
+/// Runs the persistent background daemon that keeps GTK4 initialized and toggles
+/// popup window visibility on `chordway open` requests.
+pub fn run_daemon() -> glib::ExitCode {
+    let sock_path = daemon_socket_path();
+    if UnixStream::connect(&sock_path).is_ok() {
+        eprintln!("ChordWay daemon is already running.");
+        return glib::ExitCode::SUCCESS;
+    }
+    let _ = std::fs::remove_file(&sock_path);
+    let Ok(listener) = UnixListener::bind(&sock_path) else {
+        eprintln!("Failed to bind daemon socket at {}", sock_path.display());
+        return glib::ExitCode::from(1);
+    };
+
+    let app = Application::builder()
+        .application_id("dev.chordway.daemon")
+        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+
+    let listener = Rc::new(RefCell::new(Some(listener)));
+    app.connect_activate(move |app| {
+        let hold_guard = Rc::new(RefCell::new(Some(app.hold())));
+        let window = create_layer_window(app, "ChordWay");
+        let provider = install_css_provider();
+
+        let state = Rc::new(RefCell::new(ActivePopup {
+            window: window.clone(),
+            provider,
+            container: None,
+            subtitle_label: None,
+            config: None,
+            entries: Rc::new(Vec::new()),
+            current_mode: Rc::new(Cell::new(ModifierMode::Normal)),
+            current_path: None,
+            current_mtime: None,
+            key_controller: None,
+        }));
+
+        // Keep hold_guard alive for the lifetime of the application
+        let _keep = hold_guard;
+
+        if let Some(listener) = listener.borrow_mut().take() {
+            let _ = listener.set_nonblocking(true);
+            let fd = listener.as_raw_fd();
+            let state_weak = Rc::downgrade(&state);
+            glib::unix_fd_add_local(fd, glib::IOCondition::IN, move |_, _| {
+                let Some(state) = state_weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                // Keep `listener` alive inside this closure for the daemon's lifetime
+                while let Ok((stream, _)) = listener.accept() {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_ok() {
+                        let raw = line.trim();
+                        if !raw.is_empty() {
+                            handle_daemon_open(&state, Path::new(raw));
+                        }
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+    });
+
+    let code = app.run_with_args::<&str>(&[]);
+    let _ = std::fs::remove_file(&sock_path);
+    code
+}
+
+fn handle_daemon_open(state_rc: &Rc<RefCell<ActivePopup>>, path: &Path) {
+    let mut state = state_rc.borrow_mut();
+
+    // If the same config is already visible, toggle it off (hide).
+    if state.window.is_visible() && state.current_path.as_deref() == Some(path) {
+        hide_daemon_popup(&mut state);
+        return;
+    }
+
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let has_dynamic_ws = state
+        .config
+        .as_ref()
+        .and_then(|c| c.workspaces.as_ref())
+        .is_some_and(|w| w.enabled);
+
+    // Fast path: static config already loaded and unchanged on disk -> just show it.
+    if state.current_path.as_deref() == Some(path)
+        && state.current_mtime == mtime
+        && !has_dynamic_ws
+        && state.container.is_some()
+    {
+        state.current_mode.set(ModifierMode::Normal);
+        if let (Some(container), Some(subtitle), Some(cfg)) = (
+            state.container.as_ref(),
+            state.subtitle_label.as_ref(),
+            state.config.as_ref(),
+        ) {
+            apply_mode_ui(
+                ModifierMode::Normal,
+                container,
+                subtitle,
+                cfg,
+                &state.entries,
+            );
+            state.window.set_visible(true);
+            state.window.present();
+            container.grab_focus();
+        }
+        return;
+    }
+
+    let cfg = match ChordwayConfig::load_from_file(path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return;
+        }
+    };
+
+    state.current_path = Some(path.to_path_buf());
+    state.current_mtime = mtime;
+
+    let state_for_dismiss = Rc::downgrade(state_rc);
+    let dismiss: Rc<dyn Fn()> = Rc::new(move || {
+        if let Some(s) = state_for_dismiss.upgrade() {
+            let mut st = s.borrow_mut();
+            hide_daemon_popup(&mut st);
+        }
+    });
+
+    populate_popup_window(&mut state, &cfg, dismiss);
+    state.window.set_visible(true);
+    state.window.present();
+    if let Some(container) = &state.container {
+        container.grab_focus();
+    }
+}
+
+fn hide_daemon_popup(state: &mut ActivePopup) {
+    state.current_mode.set(ModifierMode::Normal);
+    if let (Some(container), Some(subtitle), Some(cfg)) = (
+        state.container.as_ref(),
+        state.subtitle_label.as_ref(),
+        state.config.as_ref(),
+    ) {
+        apply_mode_ui(
+            ModifierMode::Normal,
+            container,
+            subtitle,
+            cfg,
+            &state.entries,
+        );
+    }
+    state.window.set_visible(false);
 }
 
 pub fn run_popup(config: ChordwayConfig) -> glib::ExitCode {
@@ -43,6 +227,13 @@ pub fn run_popup(config: ChordwayConfig) -> glib::ExitCode {
     code
 }
 
+fn daemon_socket_path() -> PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    dir.join("chordway-daemon.sock")
+}
+
 fn popup_socket_path() -> PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -50,14 +241,10 @@ fn popup_socket_path() -> PathBuf {
     dir.join("chordway-popup.sock")
 }
 
-fn build_popup_window(
-    app: &Application,
-    config: &ChordwayConfig,
-    listener: &Rc<RefCell<Option<UnixListener>>>,
-) {
+fn create_layer_window(app: &Application, title: &str) -> ApplicationWindow {
     let window = ApplicationWindow::builder()
         .application(app)
-        .title(&config.title)
+        .title(title)
         .resizable(false)
         .decorated(false)
         .build();
@@ -66,16 +253,80 @@ fn build_popup_window(
     window.set_layer(Layer::Overlay);
     window.set_keyboard_mode(KeyboardMode::Exclusive);
     window.add_css_class("chordway-window");
+    window
+}
 
-    // Apply user theme CSS
+fn install_css_provider() -> CssProvider {
     let provider = CssProvider::new();
-    provider.load_from_string(&generate_popup_css(&config.theme));
     if let Some(display) = gdk::Display::default() {
         gtk4::style_context_add_provider_for_display(
             &display,
             &provider,
             gtk4::STYLE_PROVIDER_PRIORITY_USER + 1,
         );
+    }
+    provider
+}
+
+fn build_popup_window(
+    app: &Application,
+    config: &ChordwayConfig,
+    listener: &Rc<RefCell<Option<UnixListener>>>,
+) {
+    let window = create_layer_window(app, &config.title);
+    let provider = install_css_provider();
+
+    let mut state = ActivePopup {
+        window: window.clone(),
+        provider,
+        container: None,
+        subtitle_label: None,
+        config: None,
+        entries: Rc::new(Vec::new()),
+        current_mode: Rc::new(Cell::new(ModifierMode::Normal)),
+        current_path: None,
+        current_mtime: None,
+        key_controller: None,
+    };
+
+    let win_for_dismiss = window.clone();
+    let dismiss: Rc<dyn Fn()> = Rc::new(move || {
+        win_for_dismiss.close();
+    });
+
+    populate_popup_window(&mut state, config, dismiss);
+
+    if let Some(listener) = listener.borrow_mut().take() {
+        let weak_win = glib::SendWeakRef::from(window.downgrade());
+        std::thread::spawn(move || {
+            if listener.accept().is_ok() {
+                glib::MainContext::default().invoke(move || {
+                    if let Some(win) = weak_win.upgrade() {
+                        win.close();
+                    }
+                });
+            }
+        });
+    }
+
+    window.present();
+    if let Some(container) = &state.container {
+        container.grab_focus();
+    }
+}
+
+fn populate_popup_window(
+    state: &mut ActivePopup,
+    config: &ChordwayConfig,
+    dismiss: Rc<dyn Fn()>,
+) {
+    state.window.set_title(Some(&config.title));
+    state
+        .provider
+        .load_from_string(&generate_popup_css(&config.theme));
+
+    if let Some(old_ctrl) = state.key_controller.take() {
+        state.window.remove_controller(&old_ctrl);
     }
 
     let container = GtkBox::new(Orientation::Vertical, 6);
@@ -93,7 +344,7 @@ fn build_popup_window(
     let button_entries: Rc<Vec<ButtonEntry>> = Rc::new({
         let mut entries = Vec::new();
 
-        // Collect primary items: either Hyprland numbered workspaces or static binds (or both)
+        // Collect primary items: either workspace provider numbered items or static binds (or both)
         let mut primary_items = Vec::new();
         let mut special_items = Vec::new();
         let mut special_title = String::from("Special Workspaces");
@@ -114,7 +365,7 @@ fn build_popup_window(
                 config.columns.max(1),
                 &config.theme.highlight_color,
                 &current_mode,
-                &window,
+                &dismiss,
                 &mut entries,
             );
             container.append(&flow);
@@ -134,7 +385,7 @@ fn build_popup_window(
                 config.columns.max(1),
                 &config.theme.highlight_color,
                 &current_mode,
-                &window,
+                &dismiss,
                 &mut entries,
             );
             container.append(&flow);
@@ -209,7 +460,7 @@ fn build_popup_window(
     }
 
     {
-        let window = window.clone();
+        let dismiss = dismiss.clone();
         let container = container.clone();
         let subtitle_label = subtitle_label.clone();
         let config = config.clone();
@@ -218,7 +469,7 @@ fn build_popup_window(
 
         key_controller.connect_key_pressed(move |_, keyval, keycode, state| {
             if keyval == gdk::Key::Escape {
-                window.close();
+                dismiss();
                 return glib::Propagation::Stop;
             }
 
@@ -251,7 +502,7 @@ fn build_popup_window(
                             spawn_command(cmd);
                         }
                         if !entry.item.stay_open {
-                            window.close();
+                            dismiss();
                         }
                         return glib::Propagation::Stop;
                     }
@@ -263,24 +514,15 @@ fn build_popup_window(
     }
 
     container.set_focusable(true);
-    window.add_controller(key_controller);
-    window.set_child(Some(&container));
+    state.window.add_controller(key_controller.clone());
+    state.window.set_child(Some(&container));
 
-    if let Some(listener) = listener.borrow_mut().take() {
-        let weak_win = glib::SendWeakRef::from(window.downgrade());
-        std::thread::spawn(move || {
-            if listener.accept().is_ok() {
-                glib::MainContext::default().invoke(move || {
-                    if let Some(win) = weak_win.upgrade() {
-                        win.close();
-                    }
-                });
-            }
-        });
-    }
-
-    window.present();
-    container.grab_focus();
+    state.container = Some(container);
+    state.subtitle_label = Some(subtitle_label);
+    state.config = Some(config.clone());
+    state.entries = button_entries;
+    state.current_mode = current_mode;
+    state.key_controller = Some(key_controller);
 }
 
 fn create_button_grid(
@@ -288,7 +530,7 @@ fn create_button_grid(
     columns: u32,
     highlight_color: &str,
     current_mode: &Rc<Cell<ModifierMode>>,
-    window: &ApplicationWindow,
+    dismiss: &Rc<dyn Fn()>,
     entries_out: &mut Vec<ButtonEntry>,
 ) -> FlowBox {
     let flow = FlowBox::builder()
@@ -312,14 +554,14 @@ fn create_button_grid(
 
         let item_clone = item.clone();
         let current_mode_clone = current_mode.clone();
-        let window_clone = window.clone();
+        let dismiss_clone = dismiss.clone();
         btn.connect_clicked(move |_| {
             let mode = current_mode_clone.get();
             if let Some(cmd) = item_clone.command_for_mode(mode) {
                 spawn_command(cmd);
             }
             if !item_clone.stay_open {
-                window_clone.close();
+                dismiss_clone();
             }
         });
 

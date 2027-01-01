@@ -22,6 +22,12 @@ struct MangoClient {
     is_named_scratchpad: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct NiriWorkspace {
+    idx: Option<i32>,
+    name: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceBinds {
     pub numbered: Vec<BindItem>,
@@ -33,6 +39,7 @@ pub fn fetch_workspaces(cfg: &WorkspacesConfig) -> WorkspaceBinds {
     match cfg.provider {
         WorkspaceProvider::Hyprland => fetch_hyprland_workspaces(cfg),
         WorkspaceProvider::MangoWm => fetch_mangowm_workspaces(cfg),
+        WorkspaceProvider::Niri => fetch_niri_workspaces(cfg),
     }
 }
 
@@ -144,30 +151,82 @@ pub fn fetch_hyprland_workspaces(cfg: &WorkspacesConfig) -> WorkspaceBinds {
         .iter()
         .map(|b| b.key.to_ascii_lowercase())
         .collect();
-    let special = if cfg.show_special {
-        special_names
-            .into_iter()
-            .map(|name| {
-                let key = assign_special_key(&name, &mut used_keys);
-                BindItem {
-                    key,
-                    label: name.clone(),
-                    alt_label: None,
-                    shift_label: None,
-                    command: cfg.special_normal_action.replace("{name}", &name),
-                    alt_command: Some(cfg.special_alt_action.replace("{name}", &name)),
-                    shift_command: Some(cfg.special_shift_action.replace("{name}", &name)),
-                    show_key: false,
-                    stay_open: false,
-                    highlight_key: true,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let special = build_named_special_binds(cfg, special_names, &mut used_keys);
 
     WorkspaceBinds { numbered, special }
+}
+
+/// Queries `niri msg -j workspaces` and builds numbered + named workspace binds.
+pub fn fetch_niri_workspaces(cfg: &WorkspacesConfig) -> WorkspaceBinds {
+    let mut workspaces = Vec::new();
+    if let Ok(output) = Command::new("niri").args(["msg", "-j", "workspaces"]).output()
+        && output.status.success()
+    {
+        workspaces = parse_niri_workspaces(&output.stdout);
+    }
+    build_niri_workspace_binds(cfg, &workspaces)
+}
+
+fn parse_niri_workspaces(raw: &[u8]) -> Vec<NiriWorkspace> {
+    serde_json::from_slice::<Vec<NiriWorkspace>>(raw).unwrap_or_default()
+}
+
+fn build_niri_workspace_binds(
+    cfg: &WorkspacesConfig,
+    workspaces: &[NiriWorkspace],
+) -> WorkspaceBinds {
+    let mut numbered_ids: BTreeSet<i32> = (1..=cfg.numbered_count as i32).collect();
+    let mut named_workspaces: BTreeSet<String> = BTreeSet::new();
+
+    for ws in workspaces {
+        if let Some(idx) = ws.idx
+            && idx > 0
+        {
+            numbered_ids.insert(idx);
+        }
+        if let Some(name) = ws.name.as_deref().map(str::trim)
+            && !name.is_empty()
+        {
+            named_workspaces.insert(name.to_string());
+        }
+    }
+
+    let numbered = build_numbered_binds(cfg, numbered_ids);
+    let mut used_keys: BTreeSet<String> = numbered
+        .iter()
+        .map(|b| b.key.to_ascii_lowercase())
+        .collect();
+    let special = build_named_special_binds(cfg, named_workspaces, &mut used_keys);
+
+    WorkspaceBinds { numbered, special }
+}
+
+fn build_named_special_binds(
+    cfg: &WorkspacesConfig,
+    names: BTreeSet<String>,
+    used_keys: &mut BTreeSet<String>,
+) -> Vec<BindItem> {
+    if !cfg.show_special {
+        return Vec::new();
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            let key = assign_special_key(&name, used_keys);
+            BindItem {
+                key,
+                label: name.clone(),
+                alt_label: None,
+                shift_label: None,
+                command: cfg.special_normal_action.replace("{name}", &name),
+                alt_command: Some(cfg.special_alt_action.replace("{name}", &name)),
+                shift_command: Some(cfg.special_shift_action.replace("{name}", &name)),
+                show_key: false,
+                stay_open: false,
+                highlight_key: true,
+            }
+        })
+        .collect()
 }
 
 fn build_numbered_binds(
@@ -239,6 +298,41 @@ mod tests {
         assert_eq!(binds[1].key, "y");
         assert_eq!(binds[1].label, "yazi");
         assert_eq!(binds[1].command, "mmsg dispatch toggle_scratchpad client,19");
+    }
+
+    #[test]
+    fn niri_workspaces_parse_and_bind() {
+        let json = br#"[
+            {"id": 1, "idx": 1, "name": null, "output": "DP-1", "is_active": true, "is_focused": true},
+            {"id": 2, "idx": 2, "name": "chat", "output": "DP-1", "is_active": false, "is_focused": false},
+            {"id": 3, "idx": 10, "name": "music", "output": "DP-1", "is_active": false, "is_focused": false}
+        ]"#;
+        let parsed = parse_niri_workspaces(json);
+        assert_eq!(parsed.len(), 3);
+
+        let cfg = WorkspacesConfig::niri();
+        let ws = build_niri_workspace_binds(&cfg, &parsed);
+        assert_eq!(ws.numbered.len(), 10);
+        assert_eq!(ws.numbered[0].key, "1");
+        assert_eq!(ws.numbered[0].command, "niri msg action focus-workspace 1");
+        assert_eq!(
+            ws.numbered[0].alt_command.as_deref(),
+            Some("niri msg action move-window-to-workspace 1")
+        );
+        assert_eq!(
+            ws.numbered[0].shift_command.as_deref(),
+            Some("niri msg action move-window-to-workspace --focus false 1")
+        );
+
+        assert_eq!(ws.special.len(), 2);
+        assert_eq!(ws.special[0].key, "c");
+        assert_eq!(ws.special[0].label, "chat");
+        assert_eq!(
+            ws.special[0].command,
+            "niri msg action focus-workspace \"chat\""
+        );
+        assert_eq!(ws.special[1].key, "m");
+        assert_eq!(ws.special[1].label, "music");
     }
 }
 
