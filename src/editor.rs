@@ -152,11 +152,12 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     let window = ApplicationWindow::builder()
         .application(app)
         .title("ChordWay — Bind Generator")
-        .default_width(860)
-        .default_height(760)
+        .default_width(950)
+        .default_height(840)
         .resizable(false)
         .build();
     window.set_icon_name(Some("chordway"));
+    window.add_css_class("chordway-editor");
 
     let detected_wm = detect_wm();
     let default_path = initial_path
@@ -223,21 +224,21 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     notebook.set_vexpand(true);
     notebook.set_hexpand(true);
 
-    // Tab 1: General, Styling & Workspaces
+    // Tab 1: General & Style
     let general_scrolled = ScrolledWindow::builder()
         .vexpand(true)
         .hexpand(true)
         .build();
-    let content = GtkBox::new(Orientation::Vertical, 12);
-    content.set_margin_top(10);
-    content.set_margin_bottom(10);
-    content.set_margin_start(10);
-    content.set_margin_end(10);
+    let content = GtkBox::new(Orientation::Vertical, 14);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(12);
+    content.set_margin_end(12);
 
     // 1. General & Descriptions (2-column grid)
     let general_grid = Grid::builder()
-        .row_spacing(6)
-        .column_spacing(12)
+        .row_spacing(8)
+        .column_spacing(18)
         .column_homogeneous(false)
         .build();
     general_grid.set_margin_top(8);
@@ -288,7 +289,7 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     content.append(&general_frame);
 
     // 2. Colors & Styling (2-column grid: Colors on left, Borders & Corners on right)
-    let style_grid = Grid::builder().row_spacing(6).column_spacing(16).build();
+    let style_grid = Grid::builder().row_spacing(8).column_spacing(18).build();
     style_grid.set_margin_top(8);
     style_grid.set_margin_bottom(8);
     style_grid.set_margin_start(10);
@@ -376,9 +377,10 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     add_grid_row_col(&style_grid, 8, 2, "Window Opacity:", &win_opacity_spin);
 
     let style_frame = Frame::new(None);
+    style_frame.add_css_class("chordway-section");
     let style_header = GtkBox::new(Orientation::Horizontal, 8);
-    let style_title = Label::new(None);
-    style_title.set_markup("<b>Colors &amp; Button Styling</b>");
+    let style_title = Label::new(Some("Colors & Button Styling"));
+    style_title.add_css_class("chordway-section-heading");
     let save_style_btn = Button::with_label("Save Style");
     let styles_dropdown = DropDown::from_strings(&["Load Style..."]);
     style_header.append(&style_title);
@@ -388,7 +390,20 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     style_frame.set_child(Some(&style_grid));
     content.append(&style_frame);
 
-    // 3-5. Workspaces Providers (Hyprland, MangoWM, Niri)
+    general_scrolled.set_child(Some(&content));
+    notebook.append_page(&general_scrolled, Some(&Label::new(Some("General & Style"))));
+
+    // Tab 2: Workspaces Providers (Hyprland, MangoWM, Niri)
+    let ws_scrolled = ScrolledWindow::builder()
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+    let ws_content = GtkBox::new(Orientation::Vertical, 14);
+    ws_content.set_margin_top(12);
+    ws_content.set_margin_bottom(12);
+    ws_content.set_margin_start(12);
+    ws_content.set_margin_end(12);
+
     let provider_specs = [
         (
             WorkspaceProvider::Hyprland,
@@ -418,25 +433,46 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     for (provider, title, special_lbl, title_lbl, default_special_title) in provider_specs {
         let (frame, panel, convert_btn) =
             build_provider_section(title, special_lbl, title_lbl, default_special_title);
-        content.append(&frame);
+        ws_content.append(&frame);
         providers.push((provider, panel));
         convert_buttons.push((provider, convert_btn));
     }
 
-    general_scrolled.set_child(Some(&content));
-    notebook.append_page(&general_scrolled, Some(&Label::new(Some("General & Style"))));
+    ws_scrolled.set_child(Some(&ws_content));
+    notebook.append_page(&ws_scrolled, Some(&Label::new(Some("Workspaces"))));
 
-    // Tab 2: Custom Binds
+    // Tab 3: Custom Binds
     let editor_css = CssProvider::new();
     editor_css.load_from_string(
         r#"
+        window.chordway-editor {
+            background-color: #16161a;
+        }
+        window.chordway-editor notebook > stack {
+            background-color: #1c1c22;
+        }
+        frame.chordway-section {
+            background-color: #262730;
+            border: 1px solid #3f414d;
+            border-radius: 10px;
+            padding: 6px 10px;
+        }
+        frame.chordway-section > border {
+            border: none;
+        }
+        .chordway-section-heading {
+            font-size: 14px;
+            font-weight: 800;
+            color: #facc15;
+            padding: 0 4px;
+        }
         .chordway-binds-tab {
-            background-color: #000000;
-            padding: 10px;
+            background-color: #16161a;
+            padding: 12px;
         }
         .chordway-binds-tab scrolledwindow,
         .chordway-binds-tab viewport {
-            background-color: #000000;
+            background-color: #16161a;
         }
         button.chordway-add-bind-btn,
         button.chordway-add-bind-btn label {
@@ -836,10 +872,10 @@ fn list_fonts() -> Vec<String> {
 }
 
 fn make_bold_frame(title: &str) -> Frame {
-    let label = Label::new(None);
-    let escaped = glib::markup_escape_text(title);
-    label.set_markup(&format!("<b>{escaped}</b>"));
+    let label = Label::new(Some(title));
+    label.add_css_class("chordway-section-heading");
     let frame = Frame::new(None);
+    frame.add_css_class("chordway-section");
     frame.set_label_widget(Some(&label));
     frame
 }
@@ -1440,12 +1476,13 @@ fn build_provider_section(
     grid.attach(&convert_btn, 0, 2, 2, 1);
 
     let header = GtkBox::new(Orientation::Horizontal, 8);
-    let title_label = Label::new(None);
-    title_label.set_markup(&format!("<b>{title}</b>"));
+    let title_label = Label::new(Some(title));
+    title_label.add_css_class("chordway-section-heading");
     header.append(&title_label);
     header.append(&enabled_switch);
 
     let frame = Frame::new(None);
+    frame.add_css_class("chordway-section");
     frame.set_label_widget(Some(&header));
     frame.set_child(Some(&grid));
 
@@ -1488,7 +1525,7 @@ fn convert_numbered_to_binds(
             },
         );
     }
-    nb.set_current_page(Some(1));
+    nb.set_current_page(Some(2));
     w.status_label
         .set_text("Generated workspace binds. Customize their names in the Binds tab!");
 }
