@@ -21,6 +21,7 @@ pub fn generate_popup_css(theme: &ThemeConfig) -> String {
     } else {
         "border: none;".to_string()
     };
+    let btn_padding = theme.button_padding;
     let font_css = match theme.font_family.as_deref().map(str::trim) {
         Some(font) if !font.is_empty() => {
             let escaped = font.replace('\\', "\\\\").replace('"', "\\\"");
@@ -103,7 +104,7 @@ button.chordway-btn {{
     font-weight: 800;
     min-width: 108px;
     min-height: 44px;
-    padding: 8px 14px;
+    padding: {btn_padding}px;
     box-shadow: none;
 }}
 
@@ -126,6 +127,7 @@ button.chordway-btn:active {{
         btn_radius = btn_radius,
         border_css = border_css,
         win_border_css = win_border_css,
+        btn_padding = btn_padding,
         font_css = font_css,
     )
 }

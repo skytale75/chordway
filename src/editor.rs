@@ -1,14 +1,16 @@
 use crate::config::{
-    BindItem, ChordwayConfig, ThemeConfig, WorkspaceProvider, WorkspacesConfig,
+    BindItem, ChordwayConfig, ModifierMode, ThemeConfig, WorkspaceProvider, WorkspacesConfig,
     config_path_for_name, default_config_dir, default_workspaces_filename, detect_wm, list_configs,
 };
+use crate::css::generate_popup_css;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Adjustment, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, ColorDialog,
-    ColorDialogButton, CssProvider, DropDown, Entry, Frame, Grid, Label, Notebook, Orientation,
-    ScrolledWindow, SpinButton, StringList, Switch, Window,
+    ColorDialogButton, CssProvider, DropDown, Entry, FlowBox, Frame, Grid, Label, Notebook,
+    Orientation, ScrolledWindow, SelectionMode, SpinButton, StringList, Switch, ToggleButton,
+    Window,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -100,6 +102,7 @@ struct EditorWidgets {
     win_border_width_spin: SpinButton,
     btn_radius_spin: SpinButton,
     win_radius_spin: SpinButton,
+    btn_padding_spin: SpinButton,
     win_opacity_spin: SpinButton,
     bg_opacity_spin: SpinButton,
     font_dropdown: DropDown,
@@ -109,6 +112,17 @@ struct EditorWidgets {
 
     binds_box: GtkBox,
     bind_rows: Rc<RefCell<Vec<BindRowWidgets>>>,
+    preview: Rc<RefCell<Option<LivePreviewWidgets>>>,
+}
+
+struct LivePreviewWidgets {
+    window: Window,
+    css_provider: CssProvider,
+    container: GtkBox,
+    title_label: Label,
+    subtitle_label: Label,
+    grid_host: GtkBox,
+    mode: Rc<Cell<ModifierMode>>,
 }
 
 pub fn run_editor(initial_path: Option<PathBuf>) -> glib::ExitCode {
@@ -156,6 +170,7 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     let config_dropdown = DropDown::from_strings(&[]);
     let new_btn = Button::with_label("+ New Bind");
     let save_btn = Button::with_label("Save Changes");
+    let preview_btn = ToggleButton::with_label("Live Preview");
     let test_btn = Button::with_label("Test Config");
 
     top_row1.append(&Label::new(Some("Configs:")));
@@ -165,6 +180,7 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     spacer.set_hexpand(true);
     top_row1.append(&spacer);
     top_row1.append(&save_btn);
+    top_row1.append(&preview_btn);
     top_row1.append(&test_btn);
     root.append(&top_row1);
 
@@ -268,6 +284,9 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     let win_radius_spin =
         SpinButton::new(Some(&Adjustment::new(14.0, 0.0, 32.0, 1.0, 1.0, 0.0)), 1.0, 0);
     win_radius_spin.set_halign(gtk4::Align::Start);
+    let btn_padding_spin =
+        SpinButton::new(Some(&Adjustment::new(8.0, 0.0, 40.0, 1.0, 2.0, 0.0)), 1.0, 0);
+    btn_padding_spin.set_halign(gtk4::Align::Start);
     let win_opacity_spin =
         SpinButton::new(Some(&Adjustment::new(1.0, 0.0, 1.0, 0.05, 0.1, 0.0)), 0.05, 2);
     win_opacity_spin.set_halign(gtk4::Align::Start);
@@ -317,7 +336,8 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
         &win_border_width_spin,
     );
     add_grid_row_col(&style_grid, 5, 2, "Window Border Color:", &win_border_color);
-    add_grid_row_col(&style_grid, 6, 2, "Window Opacity:", &win_opacity_spin);
+    add_grid_row_col(&style_grid, 6, 2, "Button Padding (px):", &btn_padding_spin);
+    add_grid_row_col(&style_grid, 7, 2, "Window Opacity:", &win_opacity_spin);
 
     let style_frame = make_bold_frame("Colors & Button Styling");
     style_frame.set_child(Some(&style_grid));
@@ -432,10 +452,12 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
     });
     let wm_snippet_entry = Entry::builder().editable(false).hexpand(true).build();
     let copy_btn = Button::with_label("Copy Command");
+    let close_btn = Button::with_label("Close");
     wm_bar.append(&Label::new(Some("WM Keybind:")));
     wm_bar.append(&wm_format_dropdown);
     wm_bar.append(&wm_snippet_entry);
     wm_bar.append(&copy_btn);
+    wm_bar.append(&close_btn);
     root.append(&wm_bar);
 
     let widgets = Rc::new(EditorWidgets {
@@ -464,6 +486,7 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
         win_border_width_spin,
         btn_radius_spin,
         win_radius_spin,
+        btn_padding_spin,
         win_opacity_spin,
         bg_opacity_spin,
         font_dropdown,
@@ -471,11 +494,13 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
         providers,
         binds_box,
         bind_rows: Rc::new(RefCell::new(Vec::new())),
+        preview: Rc::new(RefCell::new(None)),
     });
 
     populate_editor(&widgets, &initial_cfg);
     refresh_config_dropdown(&widgets, Some(&default_path));
     update_wm_snippet(&widgets);
+    wire_live_preview_signals(&widgets);
 
     // Wire Workspaces Provider toggles (mutually exclusive) & Convert buttons
     for (idx, (provider, panel)) in widgets.providers.iter().enumerate() {
@@ -621,6 +646,19 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
         });
     }
 
+    // Wire Live Preview toggle
+    {
+        let w = widgets.clone();
+        let parent_win = window.clone();
+        preview_btn.connect_toggled(move |btn| {
+            if btn.is_active() {
+                open_live_preview(&parent_win, &w, btn);
+            } else {
+                close_live_preview(&w);
+            }
+        });
+    }
+
     // Wire Test Popup
     {
         let w = widgets.clone();
@@ -653,6 +691,14 @@ fn build_editor_window(app: &Application, initial_path: Option<PathBuf>) {
                     .set_text(w.wm_snippet_entry.text().as_str());
                 w.status_label.set_text("Copied WM keybind command to clipboard.");
             }
+        });
+    }
+
+    // Wire Close button
+    {
+        let win = window.clone();
+        close_btn.connect_clicked(move |_| {
+            win.close();
         });
     }
 
@@ -769,6 +815,7 @@ fn populate_editor(w: &EditorWidgets, cfg: &ChordwayConfig) {
     } else {
         0.0
     });
+    w.btn_padding_spin.set_value(cfg.theme.button_padding as f64);
     w.win_opacity_spin.set_value(cfg.theme.window_opacity);
     w.bg_opacity_spin.set_value(cfg.theme.background_opacity);
     let font_idx = cfg
@@ -800,6 +847,8 @@ fn populate_editor(w: &EditorWidgets, cfg: &ChordwayConfig) {
     for bind in &cfg.binds {
         append_bind_row(w, bind);
     }
+
+    refresh_live_preview(w);
 }
 
 fn append_bind_row(w: &EditorWidgets, item: &BindItem) {
@@ -941,6 +990,7 @@ fn collect_config(w: &EditorWidgets) -> ChordwayConfig {
             rounded: w.btn_radius_spin.value() as u32 > 0 || w.win_radius_spin.value() as u32 > 0,
             border_radius: w.btn_radius_spin.value() as u32,
             window_radius: w.win_radius_spin.value() as u32,
+            button_padding: w.btn_padding_spin.value() as u32,
             window_opacity: w.win_opacity_spin.value(),
             background_opacity: w.bg_opacity_spin.value(),
             font_family: {
@@ -1369,6 +1419,238 @@ fn inline_md_to_pango(text: &str) -> String {
     }
 
     out
+}
+
+fn wire_live_preview_signals(w: &Rc<EditorWidgets>) {
+    for color_btn in [
+        &w.bg_color,
+        &w.alt_bg_color,
+        &w.shift_bg_color,
+        &w.text_color,
+        &w.highlight_color,
+        &w.btn_bg_color,
+        &w.btn_text_color,
+        &w.border_color,
+        &w.win_border_color,
+    ] {
+        let w = w.clone();
+        color_btn.connect_rgba_notify(move |_| refresh_live_preview(&w));
+    }
+
+    for spin in [
+        &w.columns_spin,
+        &w.border_width_spin,
+        &w.win_border_width_spin,
+        &w.btn_radius_spin,
+        &w.win_radius_spin,
+        &w.btn_padding_spin,
+        &w.win_opacity_spin,
+        &w.bg_opacity_spin,
+    ] {
+        let w = w.clone();
+        spin.connect_value_changed(move |_| refresh_live_preview(&w));
+    }
+
+    for entry in [
+        &w.title_entry,
+        &w.desc_entry,
+        &w.alt_desc_entry,
+        &w.shift_desc_entry,
+    ] {
+        let w = w.clone();
+        entry.connect_changed(move |_| refresh_live_preview(&w));
+    }
+
+    {
+        let w_cb = w.clone();
+        w.font_dropdown
+            .connect_selected_notify(move |_| refresh_live_preview(&w_cb));
+    }
+}
+
+fn open_live_preview(
+    parent: &ApplicationWindow,
+    w: &Rc<EditorWidgets>,
+    toggle_btn: &ToggleButton,
+) {
+    {
+        let existing = w.preview.borrow();
+        if let Some(p) = existing.as_ref() {
+            let win = p.window.clone();
+            drop(existing);
+            refresh_live_preview(w);
+            win.set_visible(true);
+            win.present();
+            return;
+        }
+    }
+
+    let win = Window::builder()
+        .title("ChordWay — Live Preview")
+        .transient_for(parent)
+        .resizable(false)
+        .build();
+    win.add_css_class("chordway-window");
+
+    let css_provider = CssProvider::new();
+    if let Some(display) = gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &css_provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_USER + 1,
+        );
+    }
+
+    let root = GtkBox::new(Orientation::Vertical, 8);
+    root.set_margin_top(8);
+    root.set_margin_bottom(8);
+    root.set_margin_start(8);
+    root.set_margin_end(8);
+
+    let mode = Rc::new(Cell::new(ModifierMode::Normal));
+    let mode_bar = GtkBox::new(Orientation::Horizontal, 6);
+    mode_bar.set_halign(gtk4::Align::Center);
+    mode_bar.append(&Label::new(Some("Preview Mode:")));
+
+    let normal_btn = ToggleButton::with_label("Normal");
+    let alt_btn = ToggleButton::with_label("Alt");
+    let shift_btn = ToggleButton::with_label("Shift");
+    alt_btn.set_group(Some(&normal_btn));
+    shift_btn.set_group(Some(&normal_btn));
+    normal_btn.set_active(true);
+
+    for (btn, target_mode) in [
+        (&normal_btn, ModifierMode::Normal),
+        (&alt_btn, ModifierMode::Alt),
+        (&shift_btn, ModifierMode::Shift),
+    ] {
+        let w = w.clone();
+        let mode = mode.clone();
+        btn.connect_toggled(move |b| {
+            if b.is_active() {
+                mode.set(target_mode);
+                refresh_live_preview(&w);
+            }
+        });
+    }
+
+    mode_bar.append(&normal_btn);
+    mode_bar.append(&alt_btn);
+    mode_bar.append(&shift_btn);
+    root.append(&mode_bar);
+
+    let container = GtkBox::new(Orientation::Vertical, 6);
+    container.add_css_class("chordway-container");
+
+    let title_label = Label::new(None);
+    title_label.add_css_class("chordway-title");
+    container.append(&title_label);
+
+    let subtitle_label = Label::new(None);
+    subtitle_label.add_css_class("chordway-subtitle");
+    container.append(&subtitle_label);
+
+    let grid_host = GtkBox::new(Orientation::Vertical, 0);
+    container.append(&grid_host);
+    root.append(&container);
+
+    win.set_child(Some(&root));
+
+    {
+        let toggle_btn = toggle_btn.clone();
+        win.connect_close_request(move |win| {
+            win.set_visible(false);
+            if toggle_btn.is_active() {
+                toggle_btn.set_active(false);
+            }
+            glib::Propagation::Stop
+        });
+    }
+
+    *w.preview.borrow_mut() = Some(LivePreviewWidgets {
+        window: win.clone(),
+        css_provider,
+        container,
+        title_label,
+        subtitle_label,
+        grid_host,
+        mode,
+    });
+
+    win.set_visible(true);
+    refresh_live_preview(w);
+    win.present();
+}
+
+fn close_live_preview(w: &EditorWidgets) {
+    let preview_ref = w.preview.borrow();
+    if let Some(p) = preview_ref.as_ref() {
+        p.window.set_visible(false);
+    }
+}
+
+fn refresh_live_preview(w: &EditorWidgets) {
+    let preview_ref = w.preview.borrow();
+    let Some(p) = preview_ref.as_ref() else {
+        return;
+    };
+    if !p.window.is_visible() {
+        return;
+    }
+
+    let cfg = collect_config(w);
+    p.css_provider
+        .load_from_string(&generate_popup_css(&cfg.theme));
+
+    let mode = p.mode.get();
+    p.container.remove_css_class("mode-alt");
+    p.container.remove_css_class("mode-shift");
+    match mode {
+        ModifierMode::Normal => {}
+        ModifierMode::Alt => p.container.add_css_class("mode-alt"),
+        ModifierMode::Shift => p.container.add_css_class("mode-shift"),
+    }
+
+    p.title_label.set_text(&cfg.title);
+    p.subtitle_label.set_text(cfg.description_for_mode(mode));
+
+    while let Some(child) = p.grid_host.first_child() {
+        p.grid_host.remove(&child);
+    }
+
+    let items: Vec<String> = if cfg.binds.is_empty() {
+        (1..=6).map(|i| format!("{i}")).collect()
+    } else {
+        cfg.binds
+            .iter()
+            .take(12)
+            .map(|b| {
+                let lbl = b.label_for_mode(mode);
+                if b.show_key && !b.key.is_empty() {
+                    format!("{}: {}", b.key, lbl)
+                } else {
+                    lbl.to_string()
+                }
+            })
+            .collect()
+    };
+
+    let cols = cfg.columns.max(1);
+    let flow = FlowBox::builder()
+        .selection_mode(SelectionMode::None)
+        .homogeneous(true)
+        .max_children_per_line(cols)
+        .min_children_per_line(cols)
+        .row_spacing(10)
+        .column_spacing(12)
+        .build();
+    for text in items {
+        let btn = Button::with_label(&text);
+        btn.add_css_class("chordway-btn");
+        btn.set_can_focus(false);
+        flow.insert(&btn, -1);
+    }
+    p.grid_host.append(&flow);
 }
 
 #[cfg(test)]
