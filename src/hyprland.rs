@@ -26,8 +26,10 @@ struct MangoClient {
     title: Option<String>,
     #[serde(default)]
     is_scratchpad: bool,
-    #[serde(default)]
+    #[serde(rename = "is_namedscratchpad", alias = "is_named_scratchpad", default)]
     is_named_scratchpad: bool,
+    #[serde(default)]
+    is_minimized: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,22 +105,35 @@ fn build_mangowm_scratchpad_binds(
         .filter_map(|c| {
             let id = c.id?.to_string();
             let label = c
-                .appid
+                .title
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .or_else(|| c.title.as_deref().filter(|s| !s.is_empty()))
+                .or_else(|| c.appid.as_deref().filter(|s| !s.is_empty()))
                 .unwrap_or(&id)
                 .to_string();
             let key = assign_special_key(&label, used_keys);
             let replace_vars = |tmpl: &str| tmpl.replace("{id}", &id).replace("{name}", &label);
+            let resolve_action = |tmpl: &str| {
+                if tmpl.contains("toggle_scratchpad") {
+                    if c.is_named_scratchpad {
+                        format!("mmsg dispatch toggle_named_scratchpad,none,{label},none")
+                    } else if c.is_minimized {
+                        format!("mmsg dispatch restore_minimized client,{id}")
+                    } else {
+                        format!("mmsg dispatch minimized client,{id}")
+                    }
+                } else {
+                    replace_vars(tmpl)
+                }
+            };
             Some(BindItem {
                 key,
                 label: label.clone(),
                 alt_label: None,
                 shift_label: None,
-                command: replace_vars(&cfg.special_normal_action),
-                alt_command: Some(replace_vars(&cfg.special_alt_action)),
-                shift_command: Some(replace_vars(&cfg.special_shift_action)),
+                command: resolve_action(&cfg.special_normal_action),
+                alt_command: Some(resolve_action(&cfg.special_alt_action)),
+                shift_command: Some(resolve_action(&cfg.special_shift_action)),
                 show_key: false,
                 stay_open: false,
                 highlight_key: true,
@@ -372,9 +387,9 @@ mod tests {
     #[test]
     fn mangowm_scratchpads_parse_and_bind() {
         let json = br#"[
-            {"id": 12, "appid": "foot", "title": "term", "is_scratchpad": true, "is_named_scratchpad": false},
-            {"id": 15, "appid": "firefox", "title": "Browser", "is_scratchpad": false, "is_named_scratchpad": false},
-            {"id": 19, "appid": "yazi", "title": "Files", "is_scratchpad": false, "is_named_scratchpad": true}
+            {"id": 12, "appid": "foot", "title": "term", "is_scratchpad": true, "is_namedscratchpad": false, "is_minimized": true},
+            {"id": 15, "appid": "firefox", "title": "Browser", "is_scratchpad": false, "is_namedscratchpad": false, "is_minimized": false},
+            {"id": 19, "appid": "yazi", "title": "Files", "is_scratchpad": true, "is_namedscratchpad": true, "is_minimized": true}
         ]"#;
         let clients = parse_mangowm_scratchpads(json);
         assert_eq!(clients.len(), 2);
@@ -383,12 +398,18 @@ mod tests {
         let mut used: BTreeSet<String> = (1..=9).map(|i| i.to_string()).collect();
         let binds = build_mangowm_scratchpad_binds(&cfg, &clients, &mut used);
         assert_eq!(binds.len(), 2);
-        assert_eq!(binds[0].key, "f");
-        assert_eq!(binds[0].label, "foot");
-        assert_eq!(binds[0].command, "mmsg dispatch toggle_scratchpad client,12");
-        assert_eq!(binds[1].key, "y");
-        assert_eq!(binds[1].label, "yazi");
-        assert_eq!(binds[1].command, "mmsg dispatch toggle_scratchpad client,19");
+        assert_eq!(binds[0].key, "t");
+        assert_eq!(binds[0].label, "term");
+        assert_eq!(
+            binds[0].command,
+            "mmsg dispatch restore_minimized client,12"
+        );
+        assert_eq!(binds[1].key, "f");
+        assert_eq!(binds[1].label, "Files");
+        assert_eq!(
+            binds[1].command,
+            "mmsg dispatch toggle_named_scratchpad,none,Files,none"
+        );
     }
 
     #[test]
