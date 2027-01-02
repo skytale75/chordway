@@ -1,6 +1,6 @@
 use crate::config::{BindItem, WorkspaceProvider, WorkspacesConfig};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
 #[derive(Debug, Deserialize)]
@@ -9,6 +9,14 @@ struct HyprWorkspace {
     #[serde(rename = "type")]
     ws_type: Option<String>,
     name: String,
+    monitor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HyprWorkspaceRule {
+    #[serde(rename = "workspaceString")]
+    workspace_string: Option<String>,
+    monitor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,29 +127,81 @@ fn build_mangowm_scratchpad_binds(
         .collect()
 }
 
-/// Queries `hyprctl -j workspaces` and builds numbered + active special workspace binds.
+/// Queries `hyprctl -j workspaces` and `hyprctl -j workspacerules` and builds numbered + active special workspace binds.
 pub fn fetch_hyprland_workspaces(cfg: &WorkspacesConfig) -> WorkspaceBinds {
+    let workspaces = Command::new("hyprctl")
+        .args(["-j", "workspaces"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<Vec<HyprWorkspace>>(&o.stdout).ok())
+        .unwrap_or_default();
+
+    let special_monitors = if cfg.show_special {
+        Command::new("hyprctl")
+            .args(["-j", "workspacerules"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_hyprland_special_monitors(&o.stdout))
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+
+    build_hyprland_workspace_binds(cfg, &workspaces, &special_monitors)
+}
+
+fn parse_hyprland_special_monitors(raw: &[u8]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Ok(rules) = serde_json::from_slice::<Vec<HyprWorkspaceRule>>(raw) else {
+        return map;
+    };
+    for rule in rules {
+        let Some(ws) = rule.workspace_string.as_deref() else {
+            continue;
+        };
+        let Some(raw_name) = ws.strip_prefix("special:") else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let Some(mon) = rule.monitor.as_deref().map(str::trim) else {
+            continue;
+        };
+        if !name.is_empty() && !mon.is_empty() {
+            map.insert(name.to_string(), mon.to_string());
+        }
+    }
+    map
+}
+
+fn build_hyprland_workspace_binds(
+    cfg: &WorkspacesConfig,
+    workspaces: &[HyprWorkspace],
+    special_monitors: &BTreeMap<String, String>,
+) -> WorkspaceBinds {
     let mut numbered_ids: BTreeSet<i32> = (1..=cfg.numbered_count as i32).collect();
     let mut special_names: BTreeSet<String> = BTreeSet::new();
+    let mut workspace_monitors: BTreeMap<String, String> = BTreeMap::new();
 
-    if let Ok(output) = Command::new("hyprctl").args(["-j", "workspaces"]).output()
-        && output.status.success()
-        && let Ok(list) = serde_json::from_slice::<Vec<HyprWorkspace>>(&output.stdout)
-    {
-        for ws in list {
-            let is_special =
-                ws.ws_type.as_deref() == Some("special") || ws.name.starts_with("special:");
-            if is_special {
-                let raw = ws.name.strip_prefix("special:").unwrap_or(&ws.name);
-                let clean = raw.strip_suffix(" silent").unwrap_or(raw);
-                if !clean.is_empty() {
-                    special_names.insert(clean.to_string());
+    for ws in workspaces {
+        let is_special =
+            ws.ws_type.as_deref() == Some("special") || ws.name.starts_with("special:");
+        if is_special {
+            let raw = ws.name.strip_prefix("special:").unwrap_or(&ws.name);
+            let clean = raw.strip_suffix(" silent").unwrap_or(raw);
+            if !clean.is_empty() {
+                special_names.insert(clean.to_string());
+                if let Some(mon) = ws.monitor.as_deref().map(str::trim)
+                    && !mon.is_empty()
+                {
+                    workspace_monitors.insert(clean.to_string(), mon.to_string());
                 }
-            } else if let Some(id) = ws.id
-                && id > 0
-            {
-                numbered_ids.insert(id);
             }
+        } else if let Some(id) = ws.id
+            && id > 0
+        {
+            numbered_ids.insert(id);
         }
     }
 
@@ -151,9 +211,40 @@ pub fn fetch_hyprland_workspaces(cfg: &WorkspacesConfig) -> WorkspaceBinds {
         .iter()
         .map(|b| b.key.to_ascii_lowercase())
         .collect();
-    let special = build_named_special_binds(cfg, special_names, &mut used_keys);
+    let mut special = build_named_special_binds(cfg, special_names, &mut used_keys);
+
+    for item in &mut special {
+        let monitor = special_monitors
+            .get(&item.label)
+            .or_else(|| workspace_monitors.get(&item.label));
+        if let Some(monitor) = monitor {
+            if cfg.special_normal_action.contains("{monitor}") {
+                item.command = item.command.replace("{monitor}", monitor);
+            } else {
+                let focus_cmd = format_focus_monitor_cmd(&cfg.special_normal_action, monitor);
+                item.command = format!("{focus_cmd} && {}", item.command);
+            }
+        } else if cfg.special_normal_action.contains("{monitor}") {
+            item.command = item.command.replace("{monitor}", "");
+        }
+    }
 
     WorkspaceBinds { numbered, special }
+}
+
+fn format_focus_monitor_cmd(action: &str, monitor: &str) -> String {
+    if action.contains("hl.dsp.") {
+        let lua_escaped = monitor.replace('\\', "\\\\").replace('"', "\\\"");
+        let dispatch_arg = format!("hl.dsp.focus({{ monitor = \"{lua_escaped}\" }})");
+        format!("hyprctl dispatch {}", shell_single_quote(&dispatch_arg))
+    } else {
+        let quoted_mon = shell_single_quote(monitor);
+        format!("hyprctl dispatch focusmonitor {quoted_mon}")
+    }
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Queries `niri msg -j workspaces` and builds numbered + named workspace binds.
@@ -333,6 +424,52 @@ mod tests {
         );
         assert_eq!(ws.special[1].key, "m");
         assert_eq!(ws.special[1].label, "music");
+    }
+
+    #[test]
+    fn hyprland_special_workspaces_use_monitor_from_workspacerules() {
+        let workspaces_json = br#"[
+            {"id": 1, "name": "1"},
+            {"id": -99, "type": "special", "name": "special:chat", "monitor": "DP-1"},
+            {"id": -98, "type": "special", "name": "special:music", "monitor": "HDMI-A-1"},
+            {"id": -97, "type": "special", "name": "special:notes"}
+        ]"#;
+        let rules_json = br#"[
+            {"workspaceString": "1", "monitor": "DP-1"},
+            {"workspaceString": "special:chat", "monitor": "DP-2", "persistent": true},
+            {"workspaceString": "special:music", "persistent": true}
+        ]"#;
+
+        let workspaces: Vec<HyprWorkspace> = serde_json::from_slice(workspaces_json).unwrap();
+        let special_monitors = parse_hyprland_special_monitors(rules_json);
+        let cfg = WorkspacesConfig::default();
+        let ws = build_hyprland_workspace_binds(&cfg, &workspaces, &special_monitors);
+
+        assert_eq!(ws.special.len(), 3);
+        assert_eq!(ws.special[0].label, "chat");
+        assert_eq!(
+            ws.special[0].command,
+            "hyprctl dispatch 'hl.dsp.focus({ monitor = \"DP-2\" })' && hyprctl dispatch 'hl.dsp.workspace.toggle_special(\"chat\")'"
+        );
+        assert_eq!(ws.special[1].label, "music");
+        assert_eq!(
+            ws.special[1].command,
+            "hyprctl dispatch 'hl.dsp.focus({ monitor = \"HDMI-A-1\" })' && hyprctl dispatch 'hl.dsp.workspace.toggle_special(\"music\")'"
+        );
+        assert_eq!(ws.special[2].label, "notes");
+        assert_eq!(
+            ws.special[2].command,
+            "hyprctl dispatch 'hl.dsp.workspace.toggle_special(\"notes\")'"
+        );
+
+        let mut standard_cfg = WorkspacesConfig::default();
+        standard_cfg.special_normal_action =
+            "hyprctl dispatch togglespecialworkspace \"{name}\"".to_string();
+        let standard_ws = build_hyprland_workspace_binds(&standard_cfg, &workspaces, &special_monitors);
+        assert_eq!(
+            standard_ws.special[0].command,
+            "hyprctl dispatch focusmonitor 'DP-2' && hyprctl dispatch togglespecialworkspace \"chat\""
+        );
     }
 }
 
